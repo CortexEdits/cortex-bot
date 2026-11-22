@@ -4,9 +4,10 @@ import json
 import logging
 import os
 import time
+from collections import deque
 from datetime import datetime, timedelta, timezone
 
-from aiogram import Bot, Dispatcher, F, Router
+from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
 from aiogram.exceptions import (
     TelegramNetworkError,
     TelegramRetryAfter,
@@ -15,6 +16,7 @@ from aiogram.exceptions import (
 from aiogram.filters import Command
 from aiogram.types import (
     CallbackQuery,
+    ChatMemberUpdated,
     FSInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -36,13 +38,20 @@ if not TOKEN:
         "Не задан BOT_TOKEN. Добавьте токен бота в переменные окружения хостинга."
     )
 
-WORK_GROUP_ID = -1004300868991  # ID закрытой группы с темами
-DEV_IDS = [
-    7492826311,
-    5469728559,
-    7274526703,
-    6055045976,
-]  # Первый ID — владелец (может передавать/возвращать любые заказы)
+# ID группы и исполнителей можно задать переменными окружения WORK_GROUP_ID и
+# DEV_IDS (через запятую) — тогда их не нужно хранить в коде.
+WORK_GROUP_ID = int(os.getenv("WORK_GROUP_ID", "-1004300868991"))  # закрытая группа с темами
+_dev_env = os.getenv("DEV_IDS", "")
+DEV_IDS = (
+    [int(x) for x in _dev_env.replace(" ", "").split(",") if x]
+    if _dev_env
+    else [
+        7492826311,
+        5469728559,
+        7274526703,
+        6055045976,
+    ]
+)  # Первый ID — владелец (может передавать/возвращать любые заказы)
 OWNER_ID = DEV_IDS[0]
 
 REVIEWS_URL = "https://t.me/CortexEdits"
@@ -54,7 +63,6 @@ MSG_NOT_TAKEN = (
     " клиенту."
 )
 MSG_OTHER_DEV = "⚠️ Заказ закреплен за другим разработчиком."
-PAYMENT_TEXT = "Реквизиты для оплаты исполнитель пришлёт прямо в этом чате."
 PRIVATE_CHANNEL_TEXT = "🔒 Приватный канал — в скором времени будет!"
 
 # Требовать хотя бы 1 видео/фото в заявке (False — можно отправить только текст)
@@ -72,6 +80,27 @@ SESSION_COUNT_DELAY = 2.0
 ALBUM_SIZE = 10
 # Сколько прошлых заказов показывать в «Мои заказы»
 MAX_HISTORY = 5
+
+# Служебные темы в рабочей группе (бот создаёт их сам при запуске)
+HISTORY_TOPIC_NAME = "📜 История заказов"
+NOTES_TOPIC_NAME = "📝 Заметки"
+
+# --- Защита ---
+MAX_DRAFT_ITEMS = 80  # максимум сообщений в одной заявке
+MAX_FOLLOWUP_ITEMS = 60  # максимум файлов за одну пачку после создания заказа
+DRAFT_TTL = 6 * 3600  # через сколько секунд забытая заявка удаляется из памяти
+MAX_REQUISITES_LEN = 800  # максимальная длина реквизитов
+# Типы файлов, которые бот не принимает от клиентов (исполняемые/опасные)
+BLOCKED_EXT = (
+    ".exe", ".msi", ".bat", ".cmd", ".com", ".scr", ".pif", ".js", ".jse",
+    ".vbs", ".vbe", ".wsf", ".ps1", ".jar", ".apk", ".lnk", ".dll", ".sh",
+    ".reg", ".hta", ".cpl",
+)
+# Анти-флуд: (сколько событий, за сколько секунд), затем блок на BLOCK_SECONDS
+MSG_LIMIT = (30, 10)
+CB_LIMIT = (12, 5)
+BLOCK_SECONDS = 60
+ORDER_COOLDOWN = 60  # пауза между созданием заказов одним клиентом (защита от спама темами)
 
 # Файл, где хранятся заказы (чтобы они не терялись при перезапуске бота)
 STATE_FILE = os.getenv("STATE_FILE", "bot_state.json")
@@ -103,8 +132,11 @@ counters = {"order": 0}
 drafts = {}  # {user_id: {"price", "messages", "summary_id"}} — заявка собирается
 dev_sessions = {}  # {thread_id: {"kind", "dev_id", "order_no", "messages", "prompt_id"}}
 dev_names = {}  # {dev_id: имя} — кэш для кнопки «Передать заказ»
+last_order_ts = {}  # {user_id: monotonic} — когда клиент в последний раз создал заказ
 last_hint = {}  # когда клиенту в последний раз показывали подсказку
-last_paid_ping = {}  # {order_no: monotonic} — защита от спама «Я оплатил»
+last_paid_ping = {}  # {(тип, order_no): monotonic} — защита от спама «Я оплатил» / «Как оплатить»
+dev_requisites = {}  # {dev_id: текст реквизитов} — сохраняются между заказами
+service_topics = {}  # {"history": thread_id, "notes": thread_id} — служебные темы
 
 router = Router()
 _create_lock = None
@@ -144,12 +176,18 @@ def save_state():
     data = {
         "counter": counters["order"],
         "orders": {str(no): order for no, order in orders.items()},
+        "requisites": {str(k): v for k, v in dev_requisites.items()},
+        "service_topics": service_topics,
     }
     tmp_path = STATE_FILE + ".tmp"
     try:
         with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False)
         os.replace(tmp_path, STATE_FILE)
+        try:
+            os.chmod(STATE_FILE, 0o600)  # файл читает только владелец
+        except OSError:
+            pass
     except OSError:
         logging.exception("Не удалось сохранить состояние в %s", STATE_FILE)
 
@@ -164,9 +202,24 @@ def load_state():
         return migrated
     except Exception:
         logging.exception("Не удалось прочитать %s", STATE_FILE)
+        # Не даём новому пустому состоянию затереть старый файл
+        try:
+            os.replace(STATE_FILE, f"{STATE_FILE}.corrupt-{int(time.time())}")
+        except OSError:
+            pass
         return migrated
 
     counters["order"] = int(data.get("counter", 0))
+    for k, v in (data.get("service_topics") or {}).items():
+        try:
+            service_topics[str(k)] = int(v)
+        except (TypeError, ValueError):
+            pass
+    for k, v in (data.get("requisites") or {}).items():
+        try:
+            dev_requisites[int(k)] = str(v)
+        except (TypeError, ValueError):
+            pass
     for no, order in data.get("orders", {}).items():
         orders[int(no)] = order
         counters["order"] = max(counters["order"], int(no))
@@ -403,6 +456,16 @@ async def send_batch(
             logging.exception("Не удалось отправить предупреждение об ошибке")
 
 
+def is_blocked_file(m) -> bool:
+    """Опасные файлы (exe, bat, apk и т.п.) от клиентов не принимаем."""
+    d = m.document
+    return bool(d and d.file_name and d.file_name.lower().endswith(BLOCKED_EXT))
+
+
+def valid_price(price: str) -> bool:
+    return price in VIDEO_FILES
+
+
 def is_file_message(m) -> bool:
     return bool(m.photo or m.video or m.document)
 
@@ -501,8 +564,9 @@ def build_client_text(order) -> str:
         ),
         3: (
             "Превью готово 👆\nПосмотри видео. Если всё нравится — оплати"
-            " заказ, и после оплаты придёт готовый файл в полном"
-            f" качестве.\n\n💳 {esc(PAYMENT_TEXT)}"
+            " заказ, и после оплаты придёт готовый файл в полном качестве."
+            "\n\n💳 Реквизиты приходят отдельным сообщением ниже ⬇️ Если его"
+            " нет — нажми «Как оплатить?»."
         ),
         4: (
             "Оплата получена ✅\nГотовим файл в полном качестве — он придёт"
@@ -525,8 +589,8 @@ def build_client_text(order) -> str:
 def client_status_kb(order):
     no, stage = order["no"], order["stage"]
     rows = []
-    if order["status"] == "active" and stage == 3:
-        rows.append([btn("💳 Я оплатил(а)", f"c_paid_{no}", style="success")])
+    if order["status"] == "active" and stage == 3 and not order.get("pay_msg_id"):
+        rows.append([btn("💳 Как оплатить?", f"c_req_{no}", style="success")])
     if order["status"] == "active" and stage <= 3:
         rows.append([btn("❌ Отменить заказ", f"c_cancel_{no}", style="danger")])
     if stage == 5:
@@ -746,8 +810,11 @@ def tariff_kb(price: str):
 # Экран тарифа
 @router.callback_query(F.data.startswith("price_"))
 async def cb_select_price(callback: CallbackQuery, bot: Bot):
-    await callback.answer()
     price = callback.data.split("_")[1]
+    if not valid_price(price):
+        await callback.answer("Эта кнопка устарела. Нажми /start", show_alert=True)
+        return
+    await callback.answer()
     text = (
         f"🎬 <b>Эдит за {esc(price)} ₽</b>\n\n"
         "<blockquote>1. Скидываешь исходники\n"
@@ -764,8 +831,11 @@ async def cb_select_price(callback: CallbackQuery, bot: Bot):
 # Как правильно снимать — с видео-примером
 @router.callback_query(F.data.startswith("how_"))
 async def cb_how_to_shoot(callback: CallbackQuery, bot: Bot):
-    await callback.answer()
     price = callback.data.split("_")[1]
+    if not valid_price(price):
+        await callback.answer("Эта кнопка устарела. Нажми /start", show_alert=True)
+        return
+    await callback.answer()
     caption = (
         f"🎥 <b>Как правильно снимать · {esc(price)} ₽</b>\n\n"
         "⬛ Пример выше 👆\n\n"
@@ -800,9 +870,12 @@ async def cb_how_to_shoot(callback: CallbackQuery, bot: Bot):
 # Начало загрузки исходников
 @router.callback_query(F.data.startswith("src_"))
 async def cb_start_upload(callback: CallbackQuery, bot: Bot):
-    await callback.answer()
     user_id = callback.from_user.id
     price = callback.data.split("_")[1]
+    if not valid_price(price):
+        await callback.answer("Эта кнопка устарела. Нажми /start", show_alert=True)
+        return
+    await callback.answer()
 
     if user_id in user_active:
         await show_has_active_order(bot, user_id)
@@ -813,7 +886,12 @@ async def cb_start_upload(callback: CallbackQuery, bot: Bot):
     if draft:
         draft["price"] = price  # уже загруженное не теряем
     else:
-        drafts[user_id] = {"price": price, "messages": [], "summary_id": None}
+        drafts[user_id] = {
+            "price": price,
+            "messages": [],
+            "summary_id": None,
+            "ts": time.time(),
+        }
 
     text = (
         f"📥 <b>Скидывай исходники</b>\n\n"
@@ -948,17 +1026,43 @@ async def draft_cancel(message: Message, bot: Bot):
     lambda m: m.from_user is not None and m.from_user.id in drafts,
 )
 async def draft_collect(message: Message):
-    drafts[message.from_user.id]["messages"].append(message)
+    draft = drafts[message.from_user.id]
+    if is_blocked_file(message):
+        await message.reply(
+            "⛔ Такие файлы бот не принимает (безопасность). Пришли видео, фото"
+            " или архив с материалами."
+        )
+        return
+    if len(draft["messages"]) >= MAX_DRAFT_ITEMS:
+        if not draft.get("limit_warned"):
+            draft["limit_warned"] = True
+            await message.reply(
+                f"📎 Достигнут лимит ({MAX_DRAFT_ITEMS} сообщений). Нажми"
+                f" «{BTN_DONE}» — остальное можно дослать после создания заказа."
+            )
+        return
+    draft["ts"] = time.time()
+    draft["messages"].append(message)
 
 
 # Подтверждение: создаём заказ и отправляем материалы
 @router.callback_query(F.data == "draft_send")
 async def cb_draft_send(callback: CallbackQuery, bot: Bot):
     user_id = callback.from_user.id
+    if user_id in user_active:
+        await callback.answer("У тебя уже есть активный заказ", show_alert=True)
+        return
+    wait = ORDER_COOLDOWN - (time.monotonic() - last_order_ts.get(user_id, -1e9))
+    if wait > 0:
+        await callback.answer(
+            f"Подожди {int(wait) + 1} сек. и нажми ещё раз", show_alert=True
+        )
+        return
     draft = drafts.pop(user_id, None)
     if not draft:
         await callback.answer("Заявка уже отправлена или устарела", show_alert=True)
         return
+    last_order_ts[user_id] = time.monotonic()
     await callback.answer("Отправляю…")
 
     try:
@@ -971,6 +1075,7 @@ async def cb_draft_send(callback: CallbackQuery, bot: Bot):
         order = await create_order(bot, callback.from_user, draft["price"])
     except Exception:
         logging.exception("Ошибка создания заказа для %s", user_id)
+        last_order_ts.pop(user_id, None)
         drafts[user_id] = draft
         await bot.send_message(
             user_id,
@@ -987,6 +1092,8 @@ async def cb_draft_send(callback: CallbackQuery, bot: Bot):
         thread_id=order["thread_id"],
         captions_title="💬 Комментарий клиента:",
     )
+    await send_panel(bot, order, note="📥 <b>Новый заказ!</b> Материалы клиента — выше.")
+    await log_history(bot, order, "📥 Новый заказ создан")
     await safe_push_client_status(bot, order)
     try:
         await callback.message.delete()
@@ -995,6 +1102,33 @@ async def cb_draft_send(callback: CallbackQuery, bot: Bot):
 
 
 # ===================== ЗАКАЗЫ: СОЗДАНИЕ И КАРТОЧКИ =====================
+
+
+def next_step_text(order) -> str:
+    """Короткая подсказка исполнителю: что делать прямо сейчас."""
+    stage = order["stage"]
+    if order["status"] != "active":
+        return "🗑 Тему можно удалить кнопкой ниже."
+    if order["dev_id"] is None:
+        return "👉 <b>Что делать:</b> нажми «🙋‍♂️ Взять заказ в работу»."
+    if stage <= 2:
+        return (
+            "👉 <b>Что делать:</b> сделай превью → «🎬 Отправить превью клиенту» →"
+            " пришли видео → «✅ Отправить клиенту»."
+        )
+    if stage == 3:
+        if order.get("pay_msg_id"):
+            req = "✅ Реквизиты клиенту отправлены."
+        else:
+            req = "⚠️ Реквизиты ещё не отправлены — нажми «💳 Отправить реквизиты клиенту»."
+        return (
+            f"⏳ <b>Ждём оплату.</b>\n{req}\n"
+            "👉 Когда деньги пришли — нажми «💰 Оплата получена»."
+        )
+    return (
+        "👉 <b>Что делать:</b> нажми «📦 Отправить готовый заказ клиенту», пришли"
+        " файл и подтверди «✅ Отправить клиенту»."
+    )
 
 
 def build_topic_text(order) -> str:
@@ -1021,6 +1155,9 @@ def build_topic_text(order) -> str:
         lines.append(f"👨‍💻 Исполнитель: {mention(order['dev_id'], name)}")
     else:
         lines.append("🟢 Свободен — ждёт исполнителя.")
+    if order["status"] == "active":
+        lines.append("")
+        lines.append(next_step_text(order))
     return "\n".join(lines)
 
 
@@ -1036,10 +1173,17 @@ def topic_kb(order):
         if stage == 2:
             rows.append([btn("🎬 Отправить превью клиенту", f"d_preview_{no}", style="primary")])
         elif stage == 3:
-            rows.append([btn("💰 Оплата получена", f"d_paid_{no}", style="success")])
+            if order.get("pay_msg_id"):
+                rows.append([btn("💰 Оплата получена", f"d_paid_{no}", style="success")])
+                rows.append([btn("💳 Реквизиты клиенту ещё раз", f"d_req_{no}")])
+            else:
+                rows.append([btn("💳 Отправить реквизиты клиенту", f"d_req_{no}", style="primary")])
+                rows.append([btn("💰 Оплата получена", f"d_paid_{no}", style="success")])
+            if dev_requisites.get(order["dev_id"]):
+                rows.append([btn("✏️ Изменить реквизиты", f"d_reqnew_{no}")])
             rows.append([btn("🎬 Отправить другое превью", f"d_preview_{no}")])
         elif stage == 4:
-            rows.append([btn("📦 Отправить заказ заказчику", f"d_final_{no}", style="success")])
+            rows.append([btn("📦 Отправить готовый заказ клиенту", f"d_final_{no}", style="success")])
         rows.append([btn("🔁 Передать заказ", f"d_xfer_{no}")])
     rows.append([btn("❌ Закрыть заказ", f"d_close_{no}", style="danger")])
     return kb(rows)
@@ -1074,6 +1218,84 @@ async def refresh_topic_card(bot: Bot, order):
     )
     order["topic_msg_id"] = sent.message_id
     save_state()
+
+
+async def ensure_service_topic(bot: Bot, key: str, name: str, force: bool = False):
+    """Возвращает id служебной темы; если её нет — создаёт."""
+    if service_topics.get(key) and not force:
+        return service_topics[key]
+    topic = await tg_call(bot.create_forum_topic, chat_id=WORK_GROUP_ID, name=name)
+    service_topics[key] = topic.message_thread_id
+    save_state()
+    return service_topics[key]
+
+
+async def log_history(bot: Bot, order, event: str):
+    """Записывает событие заказа в тему «История заказов». Ошибки не мешают работе."""
+    try:
+        username = (
+            f"@{esc(order['client_username'])}"
+            if order.get("client_username")
+            else "без юзернейма"
+        )
+        text = (
+            f"🕒 <code>{fmt_ts(now_ts())}</code> · <b>Заказ №{order['no']}</b>"
+            f" · {esc(str(order['price']))} ₽\n"
+            f"{event}\n"
+            f"👤 {mention(order['user_id'], order['client_name'])} ({username}) ·"
+            f" <code>{order['user_id']}</code>"
+        )
+        if order.get("dev_id"):
+            name = order.get("dev_name") or f"ID {order['dev_id']}"
+            text += f"\n👨‍💻 {esc(name)}"
+        for attempt in (1, 2):
+            thread = await ensure_service_topic(
+                bot, "history", HISTORY_TOPIC_NAME, force=attempt == 2
+            )
+            try:
+                await tg_call(
+                    bot.send_message,
+                    chat_id=WORK_GROUP_ID,
+                    message_thread_id=thread,
+                    text=text,
+                    parse_mode="HTML",
+                    disable_notification=True,
+                )
+                return
+            except Exception as e:
+                if attempt == 2 or "thread" not in str(e).lower():
+                    raise
+    except Exception:
+        logging.exception("Не удалось записать историю заказа №%s", order.get("no"))
+
+
+async def delete_panel(bot: Bot, order):
+    mid = order.pop("panel_msg_id", None)
+    if mid:
+        try:
+            await bot.delete_message(WORK_GROUP_ID, mid)
+        except Exception:
+            pass
+
+
+async def send_panel(bot: Bot, order, note: str = ""):
+    """«Пульт» внизу темы: старый удаляется, новое сообщение с подсказкой и
+    кнопками текущего шага всегда оказывается последним — листать вверх не надо."""
+    await delete_panel(bot, order)
+    text = (f"{note}\n\n" if note else "") + next_step_text(order)
+    try:
+        sent = await tg_call(
+            bot.send_message,
+            chat_id=WORK_GROUP_ID,
+            message_thread_id=order["thread_id"],
+            text=text[:4096],
+            reply_markup=topic_kb(order),
+            parse_mode="HTML",
+        )
+        order["panel_msg_id"] = sent.message_id
+        save_state()
+    except Exception:
+        logging.exception("Не удалось отправить пульт (заказ №%s)", order["no"])
 
 
 async def create_order(bot: Bot, user, price) -> dict:
@@ -1159,6 +1381,15 @@ async def push_client_status(bot: Bot, order, media=None):
     order["status_msg_id"] = new_id
     save_state()
 
+    # Сообщение с реквизитами нужно только на шаге 3
+    if order["stage"] != 3 and order.get("pay_msg_id"):
+        try:
+            await bot.delete_message(chat_id=user_id, message_id=order["pay_msg_id"])
+        except Exception:
+            pass
+        order["pay_msg_id"] = None
+        save_state()
+
     if old_id:
         try:
             await bot.delete_message(chat_id=user_id, message_id=old_id)
@@ -1225,6 +1456,9 @@ async def client_message(message: Message, bot: Bot):
     user_id = message.from_user.id
     order = orders.get(user_active.get(user_id))
 
+    if message.text and message.text.startswith("/"):
+        return  # команды в чат с исполнителем не пересылаем
+
     if order is None:
         now = time.monotonic()
         if now - last_hint.get(user_id, 0) > 30:
@@ -1248,6 +1482,11 @@ async def client_message(message: Message, bot: Bot):
             logging.exception("Не удалось переслать сообщение клиента %s", user_id)
         return
 
+    if is_blocked_file(message):
+        await message.reply("⛔ Такие файлы бот не принимает (безопасность).")
+        return
+    if len(batcher.buffers.get(user_id, [])) >= MAX_FOLLOWUP_ITEMS:
+        return
     batcher.add(user_id, message, FOLLOWUP_DELAY, bot)
 
 
@@ -1316,8 +1555,13 @@ async def c_cancel_yes(callback: CallbackQuery, bot: Bot):
 
     finish_order(order, "cancelled")
     await callback.answer("Заказ отменён")
+    await log_history(bot, order, "✖ Отменён клиентом")
 
-    for msg_id in {order.get("status_msg_id"), callback.message.message_id}:
+    for msg_id in {
+        order.get("status_msg_id"),
+        order.get("pay_msg_id"),
+        callback.message.message_id,
+    }:
         if msg_id:
             try:
                 await bot.delete_message(callback.from_user.id, msg_id)
@@ -1341,43 +1585,86 @@ async def c_cancel_yes(callback: CallbackQuery, bot: Bot):
         pass
 
 
+def ping_allowed(kind: str, no: int, seconds: int = 60) -> bool:
+    """Защита от спама кнопками клиента."""
+    now = time.monotonic()
+    if now - last_paid_ping.get((kind, no), 0) < seconds:
+        return False
+    last_paid_ping[(kind, no)] = now
+    return True
+
+
+def who_text(order) -> str:
+    if order["dev_id"]:
+        return mention(order["dev_id"], order.get("dev_name") or "исполнитель")
+    return "Команда"
+
+
+@router.callback_query(F.data.startswith("c_req_"))
+async def c_request_requisites(callback: CallbackQuery, bot: Bot):
+    """Клиент просит реквизиты (если они ещё не пришли)."""
+    order = get_client_order(callback, int(callback.data.split("_")[2]))
+    if not order or order["stage"] != 3:
+        await callback.answer("Сейчас оплата не требуется", show_alert=True)
+        return
+    if order.get("pay_msg_id"):
+        await callback.answer("Реквизиты уже отправлены — они ниже ⬇️", show_alert=True)
+        return
+    if not ping_allowed("req", order["no"]):
+        await callback.answer("Исполнитель уже получил запрос — реквизиты скоро придут.")
+        return
+    await send_panel(
+        bot,
+        order,
+        note=(
+            f"💳 Клиент хочет оплатить заказ №{order['no']}. {who_text(order)},"
+            " отправь реквизиты."
+        ),
+    )
+    await callback.answer(
+        "✅ Попросил исполнителя прислать реквизиты — они придут сюда.",
+        show_alert=True,
+    )
+
+
 @router.callback_query(F.data.startswith("c_paid_"))
 async def c_paid(callback: CallbackQuery, bot: Bot):
     order = get_client_order(callback, int(callback.data.split("_")[2]))
     if not order or order["stage"] != 3:
         await callback.answer("Сейчас оплата не требуется", show_alert=True)
         return
-
-    now = time.monotonic()
-    if now - last_paid_ping.get(order["no"], 0) < 60:
+    if not ping_allowed("paid", order["no"]):
         await callback.answer("Исполнитель уже получил сообщение — он проверит оплату.")
         return
-    last_paid_ping[order["no"]] = now
 
-    who = (
-        mention(order["dev_id"], order.get("dev_name") or "исполнитель")
-        if order["dev_id"]
-        else "Команда"
+    await send_panel(
+        bot,
+        order,
+        note=(
+            f"💳 <b>Клиент пишет, что оплатил(а) заказ №{order['no']}.</b>\n"
+            f"{who_text(order)}, проверь поступление и нажми «💰 Оплата получена»."
+        ),
     )
-    try:
-        await bot.send_message(
-            chat_id=WORK_GROUP_ID,
-            message_thread_id=order["thread_id"],
-            text=(
-                f"💳 Клиент пишет, что оплатил(а) заказ №{order['no']}."
-                f" {who}, проверь поступление и нажми «💰 Оплата получена»."
-            ),
-            parse_mode="HTML",
-            reply_markup=kb([
-                [btn("💰 Оплата получена", f"d_paid_{order['no']}", style="success")]
-            ]),
-        )
-    except Exception:
-        logging.exception("Не удалось отправить уведомление об оплате")
+    # Кнопка на сообщении с реквизитами превращается в «ждём проверку»
+    pay_id = order.get("pay_msg_id")
+    if pay_id:
+        try:
+            await bot.edit_message_reply_markup(
+                chat_id=order["user_id"],
+                message_id=pay_id,
+                reply_markup=kb([[btn("⏳ Исполнитель проверяет оплату", f"c_wait_{order['no']}")]]),
+            )
+        except Exception:
+            pass
     await callback.answer(
         "✅ Передал исполнителю — он проверит оплату и вернётся к тебе.",
         show_alert=True,
     )
+
+
+@router.callback_query(F.data.startswith("c_wait_"))
+async def c_wait(callback: CallbackQuery):
+    await callback.answer("Исполнитель уже проверяет оплату — скоро напишет 🖤", show_alert=True)
 
 
 # ===================== РАЗРАБОТЧИКИ: КНОПКИ ЗАКАЗА =====================
@@ -1442,6 +1729,10 @@ async def d_take(callback: CallbackQuery, bot: Bot):
 
     await callback.answer("Вы успешно взяли заказ!")
     await refresh_topic_card(bot, order)
+    await send_panel(
+        bot, order, note=f"🙋‍♂️ <b>Заказ взял:</b> {mention(dev.id, dev.full_name)}"
+    )
+    await log_history(bot, order, "🙋‍♂️ Взят в работу")
     if advance:
         await safe_push_client_status(bot, order)
 
@@ -1449,29 +1740,43 @@ async def d_take(callback: CallbackQuery, bot: Bot):
 # --- загрузка превью / готового заказа ---
 
 
-def session_text(kind: str, count: int) -> str:
+def session_text(kind: str, count: int, dev_id=None) -> str:
     if kind == "preview":
-        head = (
-            "🎬 <b>Превью для клиента</b>\nПришли в эту тему видео (запись"
-            " экрана или превью) — можно несколько файлов."
+        if dev_requisites.get(dev_id):
+            req = "💳 Реквизиты уйдут клиенту отдельным сообщением автоматически."
+        else:
+            req = "💳 Реквизиты не сохранены — после превью отправишь их кнопкой."
+        return (
+            "🎬 <b>Отправка превью клиенту</b>\n\n"
+            "1️⃣ Пришли в эту тему видео превью (можно несколько файлов)\n"
+            "2️⃣ Нажми «✅ Отправить клиенту»\n\n"
+            f"{req}\n\n"
+            f"📎 Принято файлов: <b>{count}</b>\n"
+            "<i>Обычный текст в теме уходит клиенту сразу. Заметка для своих — начни сообщение с #.</i>"
         )
-    else:
-        head = (
-            "📦 <b>Выдача заказа</b>\nОплата подтверждена ✅ Пришли готовый"
-            " файл (лучше документом, в полном качестве) — можно несколько"
-            " файлов."
+    if kind == "final":
+        return (
+            "📦 <b>Отправка готового заказа</b>\nОплата подтверждена ✅\n\n"
+            "1️⃣ Пришли готовый файл (лучше документом, в полном качестве) —"
+            " можно несколько\n"
+            "2️⃣ Нажми «✅ Отправить клиенту»\n\n"
+            f"📎 Принято файлов: <b>{count}</b>\n"
+            "<i>Обычный текст в теме уходит клиенту сразу. Заметка для своих — начни сообщение с #.</i>"
         )
     return (
-        f"{head}\nКогда загрузишь — нажми «✅ Отправить клиенту».\n\n📎 Принято"
-        f" файлов: <b>{count}</b>"
+        "💳 <b>Реквизиты для клиента</b>\n\n"
+        "Пришли <b>одним сообщением</b> текст реквизитов (карта / СБП, имя"
+        " получателя, банк).\n"
+        "Я отправлю их клиенту отдельным сообщением и сохраню — в следующий раз"
+        " они уйдут одной кнопкой."
     )
 
 
-def session_kb(no: int):
-    return kb([[
-        btn("✅ Отправить клиенту", f"d_send_{no}", style="success"),
-        btn("✖ Отмена", f"d_sessno_{no}", style="danger"),
-    ]])
+def session_kb(kind: str, no: int):
+    cancel = btn("✖ Отмена", f"d_sessno_{no}", style="danger")
+    if kind == "req":
+        return kb([[cancel]])
+    return kb([[btn("✅ Отправить клиенту", f"d_send_{no}", style="success"), cancel]])
 
 
 async def start_dev_session(bot: Bot, order, kind: str, dev_id: int):
@@ -1483,13 +1788,14 @@ async def start_dev_session(bot: Bot, order, kind: str, dev_id: int):
         except Exception:
             pass
     session_batcher.drop(thread_id)
+    await delete_panel(bot, order)  # внизу темы остаётся только окно загрузки
 
     sent = await tg_call(
         bot.send_message,
         chat_id=WORK_GROUP_ID,
         message_thread_id=thread_id,
-        text=session_text(kind, 0),
-        reply_markup=session_kb(order["no"]),
+        text=session_text(kind, 0, dev_id),
+        reply_markup=session_kb(kind, order["no"]),
         parse_mode="HTML",
     )
     dev_sessions[thread_id] = {
@@ -1510,8 +1816,8 @@ async def flush_session_count(bot: Bot, thread_id: int, messages: list):
         await bot.edit_message_text(
             chat_id=WORK_GROUP_ID,
             message_id=session["prompt_id"],
-            text=session_text(session["kind"], len(session["messages"])),
-            reply_markup=session_kb(session["order_no"]),
+            text=session_text(session["kind"], len(session["messages"]), session["dev_id"]),
+            reply_markup=session_kb(session["kind"], session["order_no"]),
             parse_mode="HTML",
         )
     except Exception:
@@ -1519,6 +1825,46 @@ async def flush_session_count(bot: Bot, thread_id: int, messages: list):
 
 
 session_batcher = Batcher(flush_session_count)
+
+
+async def send_requisites(bot: Bot, order, text: str) -> bool:
+    """Отдельное сообщение клиенту с реквизитами и кнопкой «Я оплатил(а)»."""
+    user_id = order["user_id"]
+    msg = (
+        f"💳 <b>Оплата заказа №{order['no']}</b> · {esc(str(order['price']))} ₽\n\n"
+        f"<code>{esc(text)}</code>\n\n"
+        "После перевода нажми кнопку ниже 👇 — исполнитель проверит оплату и"
+        " пришлёт готовый файл."
+    )
+    old = order.get("pay_msg_id")
+    try:
+        sent = await tg_call(
+            bot.send_message,
+            chat_id=user_id,
+            text=msg,
+            reply_markup=kb([[btn("💳 Я оплатил(а)", f"c_paid_{order['no']}", style="success")]]),
+            parse_mode="HTML",
+        )
+    except Exception:
+        logging.exception("Не удалось отправить реквизиты клиенту (заказ №%s)", order["no"])
+        return False
+    order["pay_msg_id"] = sent.message_id
+    save_state()
+    if old:
+        try:
+            await bot.delete_message(user_id, old)
+        except Exception:
+            pass
+    # Кнопка «Как оплатить?» в статусе больше не нужна
+    status_id = order.get("status_msg_id")
+    if status_id:
+        try:
+            await bot.edit_message_reply_markup(
+                chat_id=user_id, message_id=status_id, reply_markup=client_status_kb(order)
+            )
+        except Exception:
+            pass
+    return True
 
 
 @router.callback_query(F.data.startswith("d_preview_"))
@@ -1547,6 +1893,46 @@ async def d_final(callback: CallbackQuery, bot: Bot):
     await start_dev_session(bot, order, "final", callback.from_user.id)
 
 
+@router.callback_query(F.data.startswith("d_req_"))
+async def d_requisites(callback: CallbackQuery, bot: Bot):
+    order = await dev_guard_assignee(callback, int(callback.data.split("_")[2]))
+    if not order:
+        return
+    if order["stage"] != 3:
+        await callback.answer("Реквизиты отправляются после превью", show_alert=True)
+        return
+    dev_id = callback.from_user.id
+    text = dev_requisites.get(dev_id)
+    if not text:
+        await callback.answer()
+        await start_dev_session(bot, order, "req", dev_id)
+        return
+    await callback.answer("Отправляю реквизиты…")
+    ok = await send_requisites(bot, order, text)
+    await refresh_topic_card(bot, order)
+    await send_panel(
+        bot,
+        order,
+        note=(
+            "✅ <b>Реквизиты отправлены клиенту</b> отдельным сообщением."
+            if ok
+            else "⚠️ Не удалось отправить реквизиты клиенту."
+        ),
+    )
+
+
+@router.callback_query(F.data.startswith("d_reqnew_"))
+async def d_requisites_new(callback: CallbackQuery, bot: Bot):
+    order = await dev_guard_assignee(callback, int(callback.data.split("_")[2]))
+    if not order:
+        return
+    if order["stage"] != 3:
+        await callback.answer("Реквизиты отправляются после превью", show_alert=True)
+        return
+    await callback.answer()
+    await start_dev_session(bot, order, "req", callback.from_user.id)
+
+
 @router.callback_query(F.data.startswith("d_sessno_"))
 async def d_session_cancel(callback: CallbackQuery, bot: Bot):
     order = await dev_guard(callback, int(callback.data.split("_")[2]))
@@ -1563,6 +1949,8 @@ async def d_session_cancel(callback: CallbackQuery, bot: Bot):
         await callback.message.delete()
     except Exception:
         pass
+    if order["status"] == "active":
+        await send_panel(bot, order, note="↩️ Отменено.")
 
 
 @router.callback_query(F.data.startswith("d_send_"))
@@ -1572,8 +1960,19 @@ async def d_send_to_client(callback: CallbackQuery, bot: Bot):
         return
     thread_id = order["thread_id"]
     session = dev_sessions.get(thread_id)
-    if not session or session["dev_id"] != callback.from_user.id:
+    if (
+        not session
+        or session["dev_id"] != callback.from_user.id
+        or session["kind"] not in ("preview", "final")
+    ):
         await callback.answer("Загрузка не найдена — нажми кнопку заново", show_alert=True)
+        return
+    kind = session["kind"]
+    if (kind == "preview" and order["stage"] not in (2, 3)) or (
+        kind == "final" and order["stage"] != 4
+    ):
+        await callback.answer("Этот шаг уже неактуален — нажми кнопку заново", show_alert=True)
+        dev_sessions.pop(thread_id, None)
         return
     if not session["messages"]:
         await callback.answer("Сначала пришли файл в эту тему", show_alert=True)
@@ -1583,31 +1982,56 @@ async def d_send_to_client(callback: CallbackQuery, bot: Bot):
     session_batcher.drop(thread_id)
     await callback.answer("Отправляю клиенту…")
 
-    kind = session["kind"]
     prev_stage = order["stage"]
+    old_pay = order.get("pay_msg_id")
     order["stage"] = 3 if kind == "preview" else 5
+    if kind == "preview":
+        order["pay_msg_id"] = None  # под новым превью реквизиты отправляются заново
 
     ok = await safe_push_client_status(bot, order, media=session["messages"])
     if not ok:
         order["stage"] = prev_stage
+        order["pay_msg_id"] = old_pay
         dev_sessions[thread_id] = session
         return
 
     order["updated"] = now_ts()
-    if kind == "final":
-        finish_order(order, "done")
-    save_state()
-
-    done_text = (
-        "✅ Превью отправлено клиенту. Ждём оплату."
-        if kind == "preview"
-        else "✅ Заказ отправлен клиенту. Заказ выполнен 🎉"
-    )
+    # Окно загрузки удаляется — вместо него приходит новое чёткое сообщение
     try:
-        await callback.message.edit_text(done_text, reply_markup=None)
+        await callback.message.delete()
     except Exception:
         pass
+
+    if kind == "final":
+        finish_order(order, "done")
+        note = "✅ <b>Заказ отправлен клиенту.</b> Заказ выполнен 🎉"
+    else:
+        # Новое превью — старые реквизиты остались выше, шлём заново под превью
+        if old_pay:
+            try:
+                await bot.delete_message(order["user_id"], old_pay)
+            except Exception:
+                pass
+        saved = dev_requisites.get(callback.from_user.id)
+        sent_req = await send_requisites(bot, order, saved) if saved else False
+        note = "✅ <b>Превью отправлено клиенту.</b> Шаг 3 из 5 — ждём оплату."
+        note += (
+            "\n💳 Реквизиты тоже отправлены клиенту (отдельным сообщением)."
+            if sent_req
+            else "\n⚠️ Реквизиты клиенту ещё не отправлены."
+        )
+    save_state()
     await refresh_topic_card(bot, order)
+    await send_panel(bot, order, note=note)
+    if kind == "final":
+        await log_history(
+            bot,
+            order,
+            "✅ Заказ выдан клиенту\n"
+            f"⏱ Создан: {fmt_ts(order['created'])} → выдан: {fmt_ts(order['updated'])}",
+        )
+    else:
+        await log_history(bot, order, "🎬 Превью отправлено клиенту, ждём оплату")
 
 
 @router.callback_query(F.data.startswith("d_paid_"))
@@ -1623,13 +2047,14 @@ async def d_paid(callback: CallbackQuery, bot: Bot):
     order["updated"] = now_ts()
     save_state()
     await callback.answer("Оплата отмечена ✅")
-    if callback.message and callback.message.message_id != order.get("topic_msg_id"):
-        try:
-            await callback.message.edit_reply_markup(reply_markup=None)
-        except Exception:
-            pass
     await refresh_topic_card(bot, order)
     await safe_push_client_status(bot, order)
+    await send_panel(
+        bot,
+        order,
+        note="💰 <b>Оплата получена ✅</b> Шаг 4 из 5. Клиент уже видит, что оплата принята.",
+    )
+    await log_history(bot, order, "💰 Оплата получена")
 
 
 # --- передача заказа другому разработчику ---
@@ -1730,6 +2155,8 @@ async def d_transfer_to(callback: CallbackQuery, bot: Bot):
         )
     except Exception:
         logging.exception("Не удалось отправить уведомление о передаче")
+    await send_panel(bot, order, note="🔁 Заказ передан — теперь он твой, если ты новый исполнитель.")
+    await log_history(bot, order, f"🔁 Передан: {esc(old_name)} → {esc(new_name)}")
 
 
 @router.callback_query(F.data.startswith("d_xferq_"))
@@ -1769,6 +2196,8 @@ async def d_transfer_to_queue(callback: CallbackQuery, bot: Bot):
         )
     except Exception:
         logging.exception("Не удалось отправить уведомление о возврате")
+    await send_panel(bot, order, note="🔓 Заказ в общей очереди.")
+    await log_history(bot, order, f"🔓 {esc(old_name)} вернул заказ в очередь")
     if regress:
         await safe_push_client_status(bot, order)
 
@@ -1814,12 +2243,15 @@ async def d_close_yes(callback: CallbackQuery, bot: Bot):
     was_active = order["status"] == "active"
     if was_active:
         finish_order(order, "cancelled")
-        status_id = order.get("status_msg_id")
-        if status_id:
-            try:
-                await bot.delete_message(order["user_id"], status_id)
-            except Exception:
-                pass
+        await log_history(
+            bot, order, f"❌ Закрыт исполнителем: {esc(callback.from_user.full_name)}"
+        )
+        for old_id in (order.get("status_msg_id"), order.get("pay_msg_id")):
+            if old_id:
+                try:
+                    await bot.delete_message(order["user_id"], old_id)
+                except Exception:
+                    pass
         try:
             await bot.send_message(
                 order["user_id"],
@@ -1867,9 +2299,52 @@ async def dev_to_client_chat(message: Message, bot: Bot):
 
     dev_id = message.from_user.id
 
-    # Идёт загрузка превью/готового заказа: файлы собираем, а не пересылаем
+    # Идёт ввод реквизитов: ждём текст, сохраняем и отправляем клиенту отдельно
     session = dev_sessions.get(thread_id)
-    if session and session["dev_id"] == dev_id and is_uploadable(message):
+    if session and session["dev_id"] == dev_id and session["kind"] == "req":
+        text = (message.text or "").strip()
+        if not text or text.startswith("/"):
+            await message.reply("Пришли реквизиты обычным текстом одним сообщением.")
+            return
+        if len(text) > MAX_REQUISITES_LEN:
+            await message.reply(f"Слишком длинно — до {MAX_REQUISITES_LEN} символов.")
+            return
+        if order["stage"] != 3:
+            dev_sessions.pop(thread_id, None)
+            await message.reply("Сейчас реквизиты отправлять не нужно.")
+            return
+        dev_sessions.pop(thread_id, None)
+        dev_requisites[dev_id] = text
+        save_state()
+        if session.get("prompt_id"):
+            try:
+                await bot.delete_message(WORK_GROUP_ID, session["prompt_id"])
+            except Exception:
+                pass
+        ok = await send_requisites(bot, order, text)
+        try:
+            await message.delete()  # реквизиты не светим в теме
+        except Exception:
+            pass
+        await refresh_topic_card(bot, order)
+        await send_panel(
+            bot,
+            order,
+            note=(
+                "✅ <b>Реквизиты отправлены клиенту</b> и сохранены — в следующий раз"
+                " уйдут одной кнопкой."
+                if ok
+                else "⚠️ Не удалось отправить реквизиты клиенту."
+            ),
+        )
+        return
+
+    # Команды и заметки для своих (текст, начинающийся с #) клиенту не уходят
+    if message.text and message.text.startswith(("/", "#")):
+        return
+
+    # Идёт загрузка превью/готового заказа: файлы собираем, а не пересылаем
+    if session and session["dev_id"] == dev_id and session["kind"] != "req" and is_uploadable(message):
         session["messages"].append(message)
         session_batcher.add(thread_id, message, SESSION_COUNT_DELAY, bot)
         return
@@ -1887,6 +2362,106 @@ async def dev_to_client_chat(message: Message, bot: Bot):
     except Exception:
         logging.exception("Не удалось отправить сообщение клиенту %s", order["user_id"])
         await message.reply("⚠️ Не удалось доставить сообщение клиенту.")
+
+
+class AntiFlood(BaseMiddleware):
+    """Защита от спама: лимит событий в окне времени, затем временный блок.
+    Заодно игнорирует всё, что пришло не из личек и не из рабочей группы."""
+
+    def __init__(self, limit, window, warn_alert: bool):
+        self.limit = limit
+        self.window = window
+        self.warn_alert = warn_alert
+        self.hits = {}
+        self.blocked = {}
+
+    def prune(self):
+        now = time.monotonic()
+        for uid in [u for u, t in self.blocked.items() if t < now]:
+            self.blocked.pop(uid, None)
+        for uid in [u for u, h in self.hits.items() if not h or now - h[-1] > self.window]:
+            self.hits.pop(uid, None)
+
+    async def __call__(self, handler, event, data):
+        if isinstance(event, CallbackQuery):
+            chat = event.message.chat if event.message else None
+        else:
+            chat = event.chat
+        if chat is None:
+            return None
+        if chat.type != "private" and chat.id != WORK_GROUP_ID:
+            return None  # чужие группы и каналы бот не обслуживает
+        user = event.from_user
+        if user is None or user.is_bot:
+            return None
+        if user.id in DEV_IDS:
+            return await handler(event, data)
+
+        now = time.monotonic()
+        until = self.blocked.get(user.id, 0)
+        if until > now:
+            if isinstance(event, CallbackQuery):
+                try:
+                    await event.answer()
+                except Exception:
+                    pass
+            return None
+
+        hits = self.hits.setdefault(user.id, deque())
+        hits.append(now)
+        while hits and now - hits[0] > self.window:
+            hits.popleft()
+        if len(hits) > self.limit:
+            self.blocked[user.id] = now + BLOCK_SECONDS
+            hits.clear()
+            logging.warning("Анти-флуд: пользователь %s заблокирован на %s сек.", user.id, BLOCK_SECONDS)
+            try:
+                if isinstance(event, CallbackQuery):
+                    await event.answer("⏳ Слишком много нажатий. Подожди минуту.", show_alert=True)
+                else:
+                    await event.answer("⏳ Слишком много сообщений. Подожди минуту и попробуй снова.")
+            except Exception:
+                pass
+            return None
+        return await handler(event, data)
+
+
+msg_flood = AntiFlood(MSG_LIMIT[0], MSG_LIMIT[1], False)
+cb_flood = AntiFlood(CB_LIMIT[0], CB_LIMIT[1], True)
+router.message.outer_middleware(msg_flood)
+router.callback_query.outer_middleware(cb_flood)
+
+
+# Бота добавили в чужую группу — сразу выходим
+@router.my_chat_member()
+async def on_added_somewhere(event: ChatMemberUpdated, bot: Bot):
+    if event.chat.type != "private" and event.chat.id != WORK_GROUP_ID:
+        if event.new_chat_member.status in ("member", "administrator"):
+            try:
+                await bot.leave_chat(event.chat.id)
+            except Exception:
+                logging.exception("Не удалось выйти из чата %s", event.chat.id)
+
+
+async def cleanup_loop():
+    """Раз в 10 минут чистит из памяти забытые заявки и служебные таймеры."""
+    while True:
+        await asyncio.sleep(600)
+        try:
+            now = time.time()
+            for uid in [u for u, d in drafts.items() if now - d.get("ts", now) > DRAFT_TTL]:
+                drafts.pop(uid, None)
+            mono = time.monotonic()
+            for key in [k for k, t in last_hint.items() if mono - t > 3600]:
+                last_hint.pop(key, None)
+            for key in [k for k, t in last_paid_ping.items() if mono - t > 3600]:
+                last_paid_ping.pop(key, None)
+            for key in [k for k, t in last_order_ts.items() if mono - t > 3600]:
+                last_order_ts.pop(key, None)
+            msg_flood.prune()
+            cb_flood.prune()
+        except Exception:
+            logging.exception("Ошибка фоновой очистки")
 
 
 # Кнопки из старых версий бота и любые устаревшие (должен быть последним!)
@@ -1914,10 +2489,22 @@ async def main():
     await bot.delete_webhook(drop_pending_updates=True)
     if migrated:
         await restore_migrated(bot, migrated)
+    for key, name in (("history", HISTORY_TOPIC_NAME), ("notes", NOTES_TOPIC_NAME)):
+        try:
+            await ensure_service_topic(bot, key, name)
+        except Exception:
+            logging.exception(
+                "Не удалось создать тему «%s» — дай боту право «Управление темами»", name
+            )
     print("Бот успешно запущен!")
-    await dp.start_polling(bot)
+    cleanup_task = asyncio.create_task(cleanup_loop())
+    try:
+        await dp.start_polling(bot)
+    finally:
+        cleanup_task.cancel()
 
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
+    logging.getLogger("aiohttp").setLevel(logging.WARNING)
     asyncio.run(main())
