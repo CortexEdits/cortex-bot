@@ -492,14 +492,9 @@ async def get_dev_name(bot: Bot, dev_id: int) -> str:
 
 def main_menu_text(user_id: int) -> str:
     text = (
-        "🖤 <b>CORTEX EDITS</b>\n"
-        "\n"
-        "Делаем стильные эдиты для твоей техники:\n"
-        "🚲 Велосипеды, BMX и МТБ\n"
-        "🛴 Самокаты\n"
-        "🏍 Мотоциклы и питбайки\n\n"
-        "⬛ Плавные переходы, классная музыка, тёмная эстетика и сочный вайб"
-        " без лишнего пафоса.\n\n"
+        "🖤 <b>CORTEX EDITS</b>\n\n"
+        "Стильные эдиты для твоей техники:\n"
+        "🚲 BMX и МТБ · 🛴 самокаты · 🏍 мото и питбайки\n\n"
         "Выбирай раздел ниже 👇"
     )
     order_no = user_active.get(user_id)
@@ -507,9 +502,8 @@ def main_menu_text(user_id: int) -> str:
         order = orders[order_no]
         text += (
             f"\n\n"
-            f"📦 <b>Активный заказ №{order['no']}</b>\n"
-            f"{progress_bar(order['stage'])} шаг {order['stage']} из"
-            f" {TOTAL_STEPS} · {STEP_NAMES[order['stage']]}"
+            f"📦 <b>Заказ №{order['no']}</b> · {progress_bar(order['stage'])}"
+            f" {order['stage']}/{TOTAL_STEPS}"
         )
     return text
 
@@ -553,35 +547,19 @@ def upload_reply_kb():
 def build_client_text(order) -> str:
     stage = order["stage"]
     descriptions = {
-        1: (
-            "Команда уже видит твою заявку 📨\nСкоро кто-то возьмёт её в"
-            " работу. Можешь писать сюда уточнения — всё долетит до"
-            " исполнителя."
-        ),
-        2: (
-            "Исполнитель уже занимается твоим эдитом 🎬\nПиши сюда любые"
-            " вопросы и уточнения."
-        ),
+        1: "Заявка отправлена — скоро возьмём в работу. Уточнения можно писать сюда.",
+        2: "Делаем твой эдит 🎬 Вопросы и уточнения пиши сюда.",
         3: (
-            "Превью готово 👆\nПосмотри видео. Если всё нравится — оплати"
-            " заказ, и после оплаты придёт готовый файл в полном качестве."
-            "\n\n💳 Реквизиты приходят отдельным сообщением ниже ⬇️ Если его"
-            " нет — нажми «Как оплатить?»."
+            "Превью выше 👆 Нравится — оплати по реквизитам ниже ⬇️ и нажми"
+            " «Я оплатил(а)». Нет реквизитов? Нажми «Как оплатить?»."
         ),
-        4: (
-            "Оплата получена ✅\nГотовим файл в полном качестве — он придёт"
-            " сюда."
-        ),
-        5: (
-            "Заказ выдан 🎉 Готовый эдит выше 👆\nСпасибо, что выбрал"
-            " CortexEdits 🖤"
-        ),
+        4: "Оплата получена ✅ Готовим файл — пришлём сюда.",
+        5: "Готово 🎉 Эдит выше 👆 Спасибо, что выбрал CortexEdits 🖤",
     }
     return (
         f"{progress_bar(stage)}  <b>Шаг {stage} из {TOTAL_STEPS}</b> ·"
         f" {STEP_NAMES[stage]}\n"
-        "\n"
-        f"<b>Заказ №{order['no']}</b> · {esc(str(order['price']))} ₽\n\n"
+        f"№{order['no']} · {esc(str(order['price']))} ₽\n\n"
         f"{descriptions[stage]}"
     )
 
@@ -778,8 +756,7 @@ async def cb_menu_order(callback: CallbackQuery, bot: Bot):
         return
 
     caption = (
-        f"💰 <b>Выбери ценовую категорию эдита</b>\n\nНажми на нужный"
-        " вариант ниже 👇"
+        f"💰 <b>Выбери тариф</b> 👇"
     )
     try:
         await bot.send_photo(
@@ -818,9 +795,8 @@ async def cb_select_price(callback: CallbackQuery, bot: Bot):
     text = (
         f"🎬 <b>Эдит за {esc(price)} ₽</b>\n\n"
         "<blockquote>1. Скидываешь исходники\n"
-        "2. Мы делаем эдит и показываем превью\n"
-        "3. Оплачиваешь — и получаешь готовый файл</blockquote>\n\n"
-        "Не знаешь, как лучше снять? Глянь примеры 👇"
+        "2. Показываем превью\n"
+        "3. Оплачиваешь — получаешь файл</blockquote>"
     )
     await bot.send_message(
         callback.from_user.id, text, reply_markup=tariff_kb(price), parse_mode="HTML"
@@ -895,11 +871,8 @@ async def cb_start_upload(callback: CallbackQuery, bot: Bot):
 
     text = (
         f"📥 <b>Скидывай исходники</b>\n\n"
-        "Присылай видео, фото и музыку. Пожелания к монтажу напиши"
-        " сообщением вместе с исходниками.\n"
-        "Когда всё отправишь — нажми «✅ Готово», проверь сводку и подтверди"
-        " отправку.\n\n"
-        "💡 Видео лучше отправлять файлом, чтобы не потерялось качество."
+        "Присылай видео, фото, музыку и пожелания, потом нажми «Готово».\n"
+        "💡 Видео лучше файлом — без потери качества."
     )
     await bot.send_message(
         user_id, text, reply_markup=upload_reply_kb(), parse_mode="HTML"
@@ -980,13 +953,10 @@ async def draft_done(message: Message, bot: Bot):
             pass
 
     text = (
-        f"🔎 <b>Проверь заявку перед отправкой</b>\n\n"
-        f"🎞 Видео, фото и файлов: <b>{media_count}</b>\n"
-        f"💬 Текстовых сообщений: <b>{text_count}</b>\n"
-        f"💰 Тариф: <b>{esc(str(draft['price']))} ₽</b>\n\n"
-        f"📝 <b>Твои пожелания:</b>\n{format_wishes(wishes)}\n\n"
-        "Чего-то не хватает? Просто пришли ещё и нажми «Готово» снова — я"
-        " обновлю сводку."
+        "🔎 <b>Проверь заявку</b>\n\n"
+        f"🎞 Файлов: <b>{media_count}</b> · 💰 Тариф: <b>{esc(str(draft['price']))} ₽</b>\n"
+        f"📝 Пожелания:\n{format_wishes(wishes)}\n\n"
+        "Чего-то не хватает? Пришли ещё и нажми «Готово» снова."
     )
     sent = await message.answer(
         text,
@@ -1092,8 +1062,8 @@ async def cb_draft_send(callback: CallbackQuery, bot: Bot):
         thread_id=order["thread_id"],
         captions_title="💬 Комментарий клиента:",
     )
-    await send_panel(bot, order, note="📥 <b>Новый заказ!</b> Материалы клиента — выше.")
-    await log_history(bot, order, "📥 Новый заказ создан")
+    await send_panel(bot, order, note="📥 <b>Новый заказ</b>")
+    await log_history(bot, order, "создан")
     await safe_push_client_status(bot, order)
     try:
         await callback.message.delete()
@@ -1105,59 +1075,40 @@ async def cb_draft_send(callback: CallbackQuery, bot: Bot):
 
 
 def next_step_text(order) -> str:
-    """Короткая подсказка исполнителю: что делать прямо сейчас."""
+    """Одна короткая строка: что делать сейчас."""
     stage = order["stage"]
     if order["status"] != "active":
-        return "🗑 Тему можно удалить кнопкой ниже."
+        return "🗑 Тему можно удалить"
     if order["dev_id"] is None:
-        return "👉 <b>Что делать:</b> нажми «🙋‍♂️ Взять заказ в работу»."
+        return "Свободен — возьми заказ"
     if stage <= 2:
-        return (
-            "👉 <b>Что делать:</b> сделай превью → «🎬 Отправить превью клиенту» →"
-            " пришли видео → «✅ Отправить клиенту»."
-        )
+        return "Сделай превью и отправь клиенту"
     if stage == 3:
         if order.get("pay_msg_id"):
-            req = "✅ Реквизиты клиенту отправлены."
-        else:
-            req = "⚠️ Реквизиты ещё не отправлены — нажми «💳 Отправить реквизиты клиенту»."
-        return (
-            f"⏳ <b>Ждём оплату.</b>\n{req}\n"
-            "👉 Когда деньги пришли — нажми «💰 Оплата получена»."
-        )
-    return (
-        "👉 <b>Что делать:</b> нажми «📦 Отправить готовый заказ клиенту», пришли"
-        " файл и подтверди «✅ Отправить клиенту»."
-    )
+            return "Ждём оплату · 💳 реквизиты отправлены"
+        return "Ждём оплату · ⚠️ реквизиты не отправлены"
+    return "Оплата есть — отправь готовый файл"
 
 
 def build_topic_text(order) -> str:
+    """Карточка заказа: только информация, кнопки — в нижнем сообщении-пульте."""
     stage = order["stage"]
     uid = order["user_id"]
-    username = (
-        f"@{esc(order['client_username'])}"
-        if order.get("client_username")
-        else "без юзернейма"
-    )
+    username = f" @{esc(order['client_username'])}" if order.get("client_username") else ""
     lines = [
-        f"🔥 <b>Заказ №{order['no']}</b> · 💰 {esc(str(order['price']))} ₽",
-        f"👤 {mention(uid, order['client_name'])} ({username}) · <code>{uid}</code>",
-        "",
-        f"{progress_bar(stage)} <b>Шаг {stage} из {TOTAL_STEPS}</b> ·"
-        f" {STEP_NAMES[stage]}",
+        f"<b>№{order['no']}</b> · {esc(str(order['price']))} ₽",
+        f"👤 {mention(uid, order['client_name'])}{username} · <code>{uid}</code>",
+        f"{progress_bar(stage)} {stage}/{TOTAL_STEPS} · {STEP_NAMES[stage]}",
     ]
     if order["status"] == "done":
-        lines.append("✅ Заказ выдан — клиенту сообщения из этой темы больше не уходят.")
+        lines.append("✅ Выдан")
     elif order["status"] == "cancelled":
-        lines.append("✖ Заказ отменён.")
+        lines.append("✖ Отменён")
     elif order["dev_id"]:
         name = order.get("dev_name") or f"ID {order['dev_id']}"
-        lines.append(f"👨‍💻 Исполнитель: {mention(order['dev_id'], name)}")
+        lines.append(f"👨‍💻 {mention(order['dev_id'], name)}")
     else:
-        lines.append("🟢 Свободен — ждёт исполнителя.")
-    if order["status"] == "active":
-        lines.append("")
-        lines.append(next_step_text(order))
+        lines.append("🟢 Свободен")
     return "\n".join(lines)
 
 
@@ -1168,31 +1119,42 @@ def topic_kb(order):
 
     rows = []
     if order["dev_id"] is None:
-        rows.append([btn("🙋‍♂️ Взять заказ в работу", f"d_take_{no}", style="success")])
+        rows.append([btn("🙋 Взять заказ", f"d_take_{no}", style="success")])
     else:
-        if stage == 2:
-            rows.append([btn("🎬 Отправить превью клиенту", f"d_preview_{no}", style="primary")])
+        if stage <= 2:
+            rows.append([btn("🎬 Отправить превью", f"d_preview_{no}", style="primary")])
         elif stage == 3:
-            if order.get("pay_msg_id"):
-                rows.append([btn("💰 Оплата получена", f"d_paid_{no}", style="success")])
-                rows.append([btn("💳 Реквизиты клиенту ещё раз", f"d_req_{no}")])
-            else:
-                rows.append([btn("💳 Отправить реквизиты клиенту", f"d_req_{no}", style="primary")])
-                rows.append([btn("💰 Оплата получена", f"d_paid_{no}", style="success")])
+            sent = bool(order.get("pay_msg_id"))
+            paid = btn("💰 Оплата получена", f"d_paid_{no}", style="success")
+            req_row = [
+                btn(
+                    "💳 Реквизиты ещё раз" if sent else "💳 Реквизиты",
+                    f"d_req_{no}",
+                    style=None if sent else "primary",
+                )
+            ]
             if dev_requisites.get(order["dev_id"]):
-                rows.append([btn("✏️ Изменить реквизиты", f"d_reqnew_{no}")])
-            rows.append([btn("🎬 Отправить другое превью", f"d_preview_{no}")])
-        elif stage == 4:
-            rows.append([btn("📦 Отправить готовый заказ клиенту", f"d_final_{no}", style="success")])
-        rows.append([btn("🔁 Передать заказ", f"d_xfer_{no}")])
-    rows.append([btn("❌ Закрыть заказ", f"d_close_{no}", style="danger")])
+                req_row.append(btn("✏️ Изменить", f"d_reqnew_{no}"))
+            if sent:
+                rows += [[paid], req_row]
+            else:
+                rows += [req_row, [paid]]
+            rows.append([btn("🎬 Другое превью", f"d_preview_{no}")])
+        else:
+            rows.append([btn("📦 Отправить файл клиенту", f"d_final_{no}", style="success")])
+        rows.append([
+            btn("🔁 Передать", f"d_xfer_{no}"),
+            btn("❌ Закрыть", f"d_close_{no}", style="danger"),
+        ])
+    if order["dev_id"] is None:
+        rows.append([btn("❌ Закрыть", f"d_close_{no}", style="danger")])
     return kb(rows)
 
 
 async def refresh_topic_card(bot: Bot, order):
     """Обновляет карточку заказа в теме (или создаёт заново, если её нет)."""
     text = build_topic_text(order)
-    markup = topic_kb(order)
+    markup = None  # кнопки живут в нижнем сообщении-пульте
     msg_id = order.get("topic_msg_id")
     if msg_id:
         try:
@@ -1230,30 +1192,54 @@ async def ensure_service_topic(bot: Bot, key: str, name: str, force: bool = Fals
     return service_topics[key]
 
 
+MAX_HISTORY_LINES = 10
+
+
+def history_text(order) -> str:
+    icon = {"active": "🟢", "done": "✅", "cancelled": "✖"}.get(order["status"], "🟢")
+    username = f" @{esc(order['client_username'])}" if order.get("client_username") else ""
+    lines = [
+        f"{icon} <b>№{order['no']}</b> · {esc(str(order['price']))} ₽ · "
+        f"{progress_bar(order['stage'])} {order['stage']}/{TOTAL_STEPS}",
+        f"👤 {mention(order['user_id'], order['client_name'])}{username} · "
+        f"<code>{order['user_id']}</code>",
+    ]
+    if order.get("dev_id"):
+        lines.append(f"👨‍💻 {esc(order.get('dev_name') or order['dev_id'])}")
+    lines.append("")
+    for ts, label in order.get("hist", [])[-MAX_HISTORY_LINES:]:
+        lines.append(f"<code>{fmt_ts(ts)}</code> {label}")
+    return "\n".join(lines)
+
+
 async def log_history(bot: Bot, order, event: str):
-    """Записывает событие заказа в тему «История заказов». Ошибки не мешают работе."""
+    """Одно сообщение на заказ в теме «История заказов»: при новых событиях оно
+    редактируется, а не плодит новые. Ошибки не мешают работе."""
     try:
-        username = (
-            f"@{esc(order['client_username'])}"
-            if order.get("client_username")
-            else "без юзернейма"
-        )
-        text = (
-            f"🕒 <code>{fmt_ts(now_ts())}</code> · <b>Заказ №{order['no']}</b>"
-            f" · {esc(str(order['price']))} ₽\n"
-            f"{event}\n"
-            f"👤 {mention(order['user_id'], order['client_name'])} ({username}) ·"
-            f" <code>{order['user_id']}</code>"
-        )
-        if order.get("dev_id"):
-            name = order.get("dev_name") or f"ID {order['dev_id']}"
-            text += f"\n👨‍💻 {esc(name)}"
+        order.setdefault("hist", []).append([now_ts(), event])
+        text = history_text(order)
+        msg_id = order.get("hist_msg_id")
+        if msg_id:
+            try:
+                await tg_call(
+                    bot.edit_message_text,
+                    chat_id=WORK_GROUP_ID,
+                    message_id=msg_id,
+                    text=text,
+                    parse_mode="HTML",
+                )
+                save_state()
+                return
+            except Exception as e:
+                if "not modified" in str(e).lower():
+                    return
+                # сообщение удалено или тема пропала — отправим заново
         for attempt in (1, 2):
             thread = await ensure_service_topic(
                 bot, "history", HISTORY_TOPIC_NAME, force=attempt == 2
             )
             try:
-                await tg_call(
+                sent = await tg_call(
                     bot.send_message,
                     chat_id=WORK_GROUP_ID,
                     message_thread_id=thread,
@@ -1261,6 +1247,8 @@ async def log_history(bot: Bot, order, event: str):
                     parse_mode="HTML",
                     disable_notification=True,
                 )
+                order["hist_msg_id"] = sent.message_id
+                save_state()
                 return
             except Exception as e:
                 if attempt == 2 or "thread" not in str(e).lower():
@@ -1282,7 +1270,7 @@ async def send_panel(bot: Bot, order, note: str = ""):
     """«Пульт» внизу темы: старый удаляется, новое сообщение с подсказкой и
     кнопками текущего шага всегда оказывается последним — листать вверх не надо."""
     await delete_panel(bot, order)
-    text = (f"{note}\n\n" if note else "") + next_step_text(order)
+    text = (f"{note}\n" if note else "") + next_step_text(order)
     try:
         sent = await tg_call(
             bot.send_message,
@@ -1555,7 +1543,7 @@ async def c_cancel_yes(callback: CallbackQuery, bot: Bot):
 
     finish_order(order, "cancelled")
     await callback.answer("Заказ отменён")
-    await log_history(bot, order, "✖ Отменён клиентом")
+    await log_history(bot, order, "отменён клиентом")
 
     for msg_id in {
         order.get("status_msg_id"),
@@ -1616,10 +1604,7 @@ async def c_request_requisites(callback: CallbackQuery, bot: Bot):
     await send_panel(
         bot,
         order,
-        note=(
-            f"💳 Клиент хочет оплатить заказ №{order['no']}. {who_text(order)},"
-            " отправь реквизиты."
-        ),
+        note=f"💳 {who_text(order)}, клиент просит реквизиты",
     )
     await callback.answer(
         "✅ Попросил исполнителя прислать реквизиты — они придут сюда.",
@@ -1640,10 +1625,7 @@ async def c_paid(callback: CallbackQuery, bot: Bot):
     await send_panel(
         bot,
         order,
-        note=(
-            f"💳 <b>Клиент пишет, что оплатил(а) заказ №{order['no']}.</b>\n"
-            f"{who_text(order)}, проверь поступление и нажми «💰 Оплата получена»."
-        ),
+        note=f"💳 <b>Клиент оплатил(а)</b> · {who_text(order)}, проверь поступление",
     )
     # Кнопка на сообщении с реквизитами превращается в «ждём проверку»
     pay_id = order.get("pay_msg_id")
@@ -1730,9 +1712,9 @@ async def d_take(callback: CallbackQuery, bot: Bot):
     await callback.answer("Вы успешно взяли заказ!")
     await refresh_topic_card(bot, order)
     await send_panel(
-        bot, order, note=f"🙋‍♂️ <b>Заказ взял:</b> {mention(dev.id, dev.full_name)}"
+        bot, order, note=f"🙋 Взял: {mention(dev.id, dev.full_name)}"
     )
-    await log_history(bot, order, "🙋‍♂️ Взят в работу")
+    await log_history(bot, order, f"взят · {esc(dev.full_name)}")
     if advance:
         await safe_push_client_status(bot, order)
 
@@ -1742,41 +1724,25 @@ async def d_take(callback: CallbackQuery, bot: Bot):
 
 def session_text(kind: str, count: int, dev_id=None) -> str:
     if kind == "preview":
-        if dev_requisites.get(dev_id):
-            req = "💳 Реквизиты уйдут клиенту отдельным сообщением автоматически."
-        else:
-            req = "💳 Реквизиты не сохранены — после превью отправишь их кнопкой."
         return (
-            "🎬 <b>Отправка превью клиенту</b>\n\n"
-            "1️⃣ Пришли в эту тему видео превью (можно несколько файлов)\n"
-            "2️⃣ Нажми «✅ Отправить клиенту»\n\n"
-            f"{req}\n\n"
-            f"📎 Принято файлов: <b>{count}</b>\n"
-            "<i>Обычный текст в теме уходит клиенту сразу. Заметка для своих — начни сообщение с #.</i>"
+            "🎬 Пришли видео превью и нажми «Отправить»\n"
+            f"📎 Файлов: <b>{count}</b>\n"
+            "<i># в начале сообщения — заметка, клиенту не уйдёт</i>"
         )
     if kind == "final":
         return (
-            "📦 <b>Отправка готового заказа</b>\nОплата подтверждена ✅\n\n"
-            "1️⃣ Пришли готовый файл (лучше документом, в полном качестве) —"
-            " можно несколько\n"
-            "2️⃣ Нажми «✅ Отправить клиенту»\n\n"
-            f"📎 Принято файлов: <b>{count}</b>\n"
-            "<i>Обычный текст в теме уходит клиенту сразу. Заметка для своих — начни сообщение с #.</i>"
+            "📦 Пришли готовый файл (лучше документом) и нажми «Отправить»\n"
+            f"📎 Файлов: <b>{count}</b>\n"
+            "<i># в начале сообщения — заметка, клиенту не уйдёт</i>"
         )
-    return (
-        "💳 <b>Реквизиты для клиента</b>\n\n"
-        "Пришли <b>одним сообщением</b> текст реквизитов (карта / СБП, имя"
-        " получателя, банк).\n"
-        "Я отправлю их клиенту отдельным сообщением и сохраню — в следующий раз"
-        " они уйдут одной кнопкой."
-    )
+    return "💳 Пришли реквизиты одним сообщением — отправлю клиенту и сохраню"
 
 
 def session_kb(kind: str, no: int):
     cancel = btn("✖ Отмена", f"d_sessno_{no}", style="danger")
     if kind == "req":
         return kb([[cancel]])
-    return kb([[btn("✅ Отправить клиенту", f"d_send_{no}", style="success"), cancel]])
+    return kb([[btn("✅ Отправить", f"d_send_{no}", style="success"), cancel]])
 
 
 async def start_dev_session(bot: Bot, order, kind: str, dev_id: int):
@@ -1831,10 +1797,9 @@ async def send_requisites(bot: Bot, order, text: str) -> bool:
     """Отдельное сообщение клиенту с реквизитами и кнопкой «Я оплатил(а)»."""
     user_id = order["user_id"]
     msg = (
-        f"💳 <b>Оплата заказа №{order['no']}</b> · {esc(str(order['price']))} ₽\n\n"
+        f"💳 <b>Оплата · №{order['no']} · {esc(str(order['price']))} ₽</b>\n"
         f"<code>{esc(text)}</code>\n\n"
-        "После перевода нажми кнопку ниже 👇 — исполнитель проверит оплату и"
-        " пришлёт готовый файл."
+        "После перевода нажми кнопку 👇"
     )
     old = order.get("pay_msg_id")
     try:
@@ -1913,11 +1878,7 @@ async def d_requisites(callback: CallbackQuery, bot: Bot):
     await send_panel(
         bot,
         order,
-        note=(
-            "✅ <b>Реквизиты отправлены клиенту</b> отдельным сообщением."
-            if ok
-            else "⚠️ Не удалось отправить реквизиты клиенту."
-        ),
+        note="✅ Реквизиты отправлены" if ok else "⚠️ Реквизиты не отправились",
     )
 
 
@@ -2004,7 +1965,7 @@ async def d_send_to_client(callback: CallbackQuery, bot: Bot):
 
     if kind == "final":
         finish_order(order, "done")
-        note = "✅ <b>Заказ отправлен клиенту.</b> Заказ выполнен 🎉"
+        note = "✅ <b>Заказ выдан</b> 🎉"
     else:
         # Новое превью — старые реквизиты остались выше, шлём заново под превью
         if old_pay:
@@ -2014,24 +1975,11 @@ async def d_send_to_client(callback: CallbackQuery, bot: Bot):
                 pass
         saved = dev_requisites.get(callback.from_user.id)
         sent_req = await send_requisites(bot, order, saved) if saved else False
-        note = "✅ <b>Превью отправлено клиенту.</b> Шаг 3 из 5 — ждём оплату."
-        note += (
-            "\n💳 Реквизиты тоже отправлены клиенту (отдельным сообщением)."
-            if sent_req
-            else "\n⚠️ Реквизиты клиенту ещё не отправлены."
-        )
+        note = "✅ <b>Превью отправлено</b>" + (" · 💳 реквизиты тоже" if sent_req else "")
     save_state()
     await refresh_topic_card(bot, order)
     await send_panel(bot, order, note=note)
-    if kind == "final":
-        await log_history(
-            bot,
-            order,
-            "✅ Заказ выдан клиенту\n"
-            f"⏱ Создан: {fmt_ts(order['created'])} → выдан: {fmt_ts(order['updated'])}",
-        )
-    else:
-        await log_history(bot, order, "🎬 Превью отправлено клиенту, ждём оплату")
+    await log_history(bot, order, "выдан" if kind == "final" else "превью отправлено")
 
 
 @router.callback_query(F.data.startswith("d_paid_"))
@@ -2052,9 +2000,9 @@ async def d_paid(callback: CallbackQuery, bot: Bot):
     await send_panel(
         bot,
         order,
-        note="💰 <b>Оплата получена ✅</b> Шаг 4 из 5. Клиент уже видит, что оплата принята.",
+        note="💰 <b>Оплата получена</b>",
     )
-    await log_history(bot, order, "💰 Оплата получена")
+    await log_history(bot, order, "оплата получена")
 
 
 # --- передача заказа другому разработчику ---
@@ -2143,20 +2091,12 @@ async def d_transfer_to(callback: CallbackQuery, bot: Bot):
     await callback.answer("Заказ передан")
     await reset_dev_session(bot, order)
     await refresh_topic_card(bot, order)
-    try:
-        await bot.send_message(
-            chat_id=WORK_GROUP_ID,
-            message_thread_id=order["thread_id"],
-            text=(
-                f"🔁 Заказ №{order['no']} передан: {mention(old_dev, old_name)} →"
-                f" {mention(new_dev, new_name)}"
-            ),
-            parse_mode="HTML",
-        )
-    except Exception:
-        logging.exception("Не удалось отправить уведомление о передаче")
-    await send_panel(bot, order, note="🔁 Заказ передан — теперь он твой, если ты новый исполнитель.")
-    await log_history(bot, order, f"🔁 Передан: {esc(old_name)} → {esc(new_name)}")
+    await send_panel(
+        bot,
+        order,
+        note=f"🔁 {mention(old_dev, old_name)} → {mention(new_dev, new_name)}",
+    )
+    await log_history(bot, order, f"передан: {esc(old_name)} → {esc(new_name)}")
 
 
 @router.callback_query(F.data.startswith("d_xferq_"))
@@ -2184,20 +2124,8 @@ async def d_transfer_to_queue(callback: CallbackQuery, bot: Bot):
     await callback.answer("Заказ возвращён в очередь")
     await reset_dev_session(bot, order)
     await refresh_topic_card(bot, order)
-    try:
-        await bot.send_message(
-            chat_id=WORK_GROUP_ID,
-            message_thread_id=order["thread_id"],
-            text=(
-                f"🔓 {mention(old_dev, old_name)} вернул заказ №{order['no']} в"
-                " общую очередь — кто-нибудь, возьмите его."
-            ),
-            parse_mode="HTML",
-        )
-    except Exception:
-        logging.exception("Не удалось отправить уведомление о возврате")
-    await send_panel(bot, order, note="🔓 Заказ в общей очереди.")
-    await log_history(bot, order, f"🔓 {esc(old_name)} вернул заказ в очередь")
+    await send_panel(bot, order, note=f"🔓 {mention(old_dev, old_name)} вернул заказ в очередь")
+    await log_history(bot, order, f"в очередь · {esc(old_name)}")
     if regress:
         await safe_push_client_status(bot, order)
 
@@ -2244,7 +2172,7 @@ async def d_close_yes(callback: CallbackQuery, bot: Bot):
     if was_active:
         finish_order(order, "cancelled")
         await log_history(
-            bot, order, f"❌ Закрыт исполнителем: {esc(callback.from_user.full_name)}"
+            bot, order, f"закрыт · {esc(callback.from_user.full_name)}"
         )
         for old_id in (order.get("status_msg_id"), order.get("pay_msg_id")):
             if old_id:
@@ -2331,10 +2259,9 @@ async def dev_to_client_chat(message: Message, bot: Bot):
             bot,
             order,
             note=(
-                "✅ <b>Реквизиты отправлены клиенту</b> и сохранены — в следующий раз"
-                " уйдут одной кнопкой."
+                "✅ Реквизиты отправлены и сохранены"
                 if ok
-                else "⚠️ Не удалось отправить реквизиты клиенту."
+                else "⚠️ Реквизиты не отправились"
             ),
         )
         return
@@ -2489,6 +2416,15 @@ async def main():
     await bot.delete_webhook(drop_pending_updates=True)
     if migrated:
         await restore_migrated(bot, migrated)
+    for order in list(orders.values()):
+        if order["status"] != "active":
+            continue
+        try:
+            await refresh_topic_card(bot, order)  # убирает старые кнопки с карточки
+            if not order.get("panel_msg_id"):
+                await send_panel(bot, order)
+        except Exception:
+            logging.exception("Не удалось обновить тему заказа №%s", order["no"])
     for key, name in (("history", HISTORY_TOPIC_NAME), ("notes", NOTES_TOPIC_NAME)):
         try:
             await ensure_service_topic(bot, key, name)
