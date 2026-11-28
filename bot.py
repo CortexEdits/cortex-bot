@@ -1,8 +1,11 @@
 import asyncio
+import csv
 import html
+import io
 import json
 import logging
 import os
+import re
 import time
 from collections import deque
 from datetime import datetime, timedelta, timezone
@@ -15,6 +18,7 @@ from aiogram.exceptions import (
 )
 from aiogram.filters import Command
 from aiogram.types import (
+    BufferedInputFile,
     CallbackQuery,
     ChatMemberUpdated,
     FSInputFile,
@@ -70,6 +74,26 @@ REQUIRE_MEDIA = True
 BTN_DONE = "✅ Готово — отправить заказ"
 BTN_CANCEL = "✖ Отменить"
 
+# Кнопки панели исполнителя — она выезжает снизу, там же, где пишутся сообщения,
+# и открывается в теме каждого заказа тому, кто его взял
+P_PREVIEW = "🎬 Отправить превью"
+P_PREVIEW2 = "🎬 Другое превью"
+P_PAID = "💰 Оплата получена"
+P_FINAL = "📦 Отправить файл клиенту"
+P_SEND = "✅ Отправить клиенту"
+P_CANCEL = "✖ Отменить загрузку"
+P_XFER = "🔁 Передать"
+P_INFO = "ℹ️ О заказе"
+P_CLOSE = "❌ Закрыть заказ"
+PANEL_LABELS = {
+    P_PREVIEW, P_PREVIEW2, P_PAID, P_FINAL, P_SEND, P_CANCEL, P_XFER, P_INFO, P_CLOSE,
+}
+
+MSG_NO_REQUISITES = (
+    "💳 Сначала сохрани реквизиты: бот → ⚙️ Настройки → 💳 Реквизиты."
+    " Они уйдут клиенту вместе с превью."
+)
+
 # Сколько секунд ждать, собирая дополнительные файлы клиента уже после создания заказа
 FOLLOWUP_DELAY = 5.0
 # Через сколько секунд после последнего файла обновлять счётчик в карточке загрузки
@@ -82,7 +106,7 @@ MAX_HISTORY = 5
 # Служебные темы в рабочей группе (бот создаёт их сам при запуске)
 HISTORY_TOPIC_NAME = "📜 История заказов"
 NOTES_TOPIC_NAME = "📝 Заметки"
-REQUISITES_TOPIC_NAME = "💳 Реквизиты"
+SETTINGS_TOPIC_NAME = "⚙️ Настройки"
 
 # --- Защита ---
 MAX_DRAFT_ITEMS = 80  # максимум сообщений в одной заявке
@@ -138,7 +162,18 @@ last_order_ts = {}  # {user_id: monotonic} — когда клиент в пос
 last_hint = {}  # когда клиенту в последний раз показывали подсказку
 last_paid_ping = {}  # {(тип, order_no): monotonic} — защита от спама «Я оплатил» / «Как оплатить»
 dev_requisites = {}  # {dev_id: текст реквизитов} — сохраняются между заказами
+admin_ids = set()  # ID админов (привязываются по юзернейму ADMIN_USERNAME)
+banned = set()  # забаненные пользователи
+known_users = set()  # все, кто запускал бота (для рассылки)
+extra_devs = []  # исполнители, добавленные админом из бота
+bot_flags = {"accepting": True}  # приём заказов (админ может поставить на паузу)
+settings_wait = {}  # {user_id: {"kind": ...}} — ждём ответ в настройках
+broadcast_pending = {}  # {admin_id: текст} — рассылка ждёт подтверждения
+bg_tasks = set()  # фоновые задачи (чтобы их не собрал сборщик мусора)
+bot_info = {"username": None, "settings_migrated": False, "old_intro": None}
 service_topics = {}  # {"history": thread_id, "notes": thread_id} — служебные темы
+req_pending = {}  # {user_id: текст} — реквизиты прошли проверку и ждут «Сохранить»
+panel_locks = {}  # {order_no: Lock} — чтобы панель заказа не дублировалась
 
 router = Router()
 _create_lock = None
@@ -180,6 +215,11 @@ def save_state():
         "orders": {str(no): order for no, order in orders.items()},
         "requisites": {str(k): v for k, v in dev_requisites.items()},
         "service_topics": service_topics,
+        "admins": sorted(admin_ids),
+        "banned": sorted(banned),
+        "users": sorted(known_users),
+        "devs": list(extra_devs),
+        "accepting": bool(bot_flags.get("accepting", True)),
     }
     tmp_path = STATE_FILE + ".tmp"
     try:
@@ -212,11 +252,26 @@ def load_state():
         return migrated
 
     counters["order"] = int(data.get("counter", 0))
+    admin_ids.update(int(x) for x in data.get("admins") or [])
+    banned.update(int(x) for x in data.get("banned") or [])
+    known_users.update(int(x) for x in data.get("users") or [])
+    bot_flags["accepting"] = bool(data.get("accepting", True))
+    for d in data.get("devs") or []:
+        d = int(d)
+        if d not in extra_devs:
+            extra_devs.append(d)
+        if d not in DEV_IDS:
+            DEV_IDS.append(d)
     for k, v in (data.get("service_topics") or {}).items():
         try:
             service_topics[str(k)] = int(v)
         except (TypeError, ValueError):
             pass
+    # Старая тема «Реквизиты» становится темой «Настройки»
+    if "requisites" in service_topics and "settings" not in service_topics:
+        service_topics["settings"] = service_topics.pop("requisites")
+        bot_info["old_intro"] = service_topics.pop("requisites_intro", None)
+        bot_info["settings_migrated"] = True
     for k, v in (data.get("requisites") or {}).items():
         try:
             dev_requisites[int(k)] = str(v)
@@ -314,6 +369,49 @@ async def tg_call(method, *args, **kwargs):
                 raise
             await asyncio.sleep(2 * attempt)
     return await method(*args, **kwargs)
+
+
+def run_bg(coro):
+    """Фоновая задача; ссылка хранится, чтобы её не собрал сборщик мусора."""
+    task = asyncio.create_task(coro)
+    bg_tasks.add(task)
+    task.add_done_callback(bg_tasks.discard)
+    return task
+
+
+async def safe_delete(message):
+    try:
+        await message.delete()
+    except Exception:
+        pass
+
+
+async def temp_notice(bot: Bot, thread_id: int, text: str, markup=None, ttl: float = 10):
+    """Короткая подсказка в теме заказа, которая сама исчезает — чат не засоряется.
+    Обычная (inline) клавиатура на ней не трогает панель под строкой ввода."""
+    try:
+        sent = await tg_call(
+            bot.send_message,
+            chat_id=WORK_GROUP_ID,
+            message_thread_id=thread_id,
+            text=text[:4096],
+            reply_markup=markup,
+            parse_mode="HTML",
+            disable_notification=True,
+        )
+    except Exception:
+        logging.exception("Не удалось отправить подсказку в тему %s", thread_id)
+        return None
+
+    async def _later():
+        await asyncio.sleep(ttl)
+        try:
+            await bot.delete_message(WORK_GROUP_ID, sent.message_id)
+        except Exception:
+            pass
+
+    run_bg(_later())
+    return sent
 
 
 class Batcher:
@@ -514,7 +612,7 @@ def main_menu_kb(user_id: int):
     orders_label = "📦 Мои заказы"
     if user_id in user_active:
         orders_label += " • 1"
-    return kb([
+    rows = [
         [btn("🎬 Заказать эдит", "menu_order", style="primary")],
         [
             btn(orders_label, "menu_orders"),
@@ -522,7 +620,10 @@ def main_menu_kb(user_id: int):
         ],
         [btn("⭐ Отзывы и работы", url=REVIEWS_URL)],
         [btn("🔒 Приватный канал", "menu_private")],
-    ])
+    ]
+    if is_dev_id(user_id):
+        rows.append([btn("⚙️ Настройки", "menu_settings")])
+    return kb(rows)
 
 
 def prices_kb():
@@ -689,11 +790,789 @@ async def show_main_menu(bot: Bot, chat_id: int):
         )
 
 
+# ===================== НАСТРОЙКИ И АДМИН-ПАНЕЛЬ =====================
+# Панель открывается в личке с ботом и выезжает снизу, как кнопки «Готово / Отменить».
+# Обычным исполнителям доступны реквизиты, их заказы и статистика, админу — ещё и
+# управление ботом (по юзернейму ADMIN_USERNAME, дальше админ привязывается по ID).
+
+ADMIN_USERNAME = "vovkalolk"
+
+S_REQ = "💳 Реквизиты"
+S_MY = "📋 Мои заказы"
+S_STAT = "📊 Моя статистика"
+S_ADMIN = "🛡 Админ-панель"
+S_CLOSE = "✖ Закрыть панель"
+A_STAT = "📊 Статистика"
+A_ACTIVE = "🗂 Все активные"
+A_PAUSE = "⏸ Пауза приёма"
+A_OPEN = "▶️ Открыть приём"
+A_CAST = "📢 Рассылка"
+A_DEVS = "👥 Исполнители"
+A_BANS = "🚫 Баны"
+A_CSV = "📥 Экспорт CSV"
+A_BACK = "⬅️ Назад"
+CANCEL_INPUT = "✖ Отмена"
+
+DEV_LABELS = {S_REQ, S_MY, S_STAT, S_ADMIN, S_CLOSE}
+ADMIN_LABELS = {A_STAT, A_ACTIVE, A_PAUSE, A_OPEN, A_CAST, A_DEVS, A_BANS, A_CSV, A_BACK}
+MAX_BROADCAST_LEN = 1000
+
+
+def is_admin(user) -> bool:
+    """Админ — по ID; первый вход по юзернейму привязывает ID (дальше смена ника не важна)."""
+    if user is None:
+        return False
+    if user.id in admin_ids:
+        return True
+    if user.username and user.username.lower() == ADMIN_USERNAME.lower():
+        admin_ids.add(user.id)
+        save_state()
+        logging.info("Админ привязан: %s", user.id)
+        return True
+    return False
+
+
+def is_dev_id(uid: int) -> bool:
+    return uid in DEV_IDS or uid in admin_ids
+
+
+def is_owner(uid: int) -> bool:
+    return uid == OWNER_ID or uid in admin_ids
+
+
+def is_staff(user) -> bool:
+    return user is not None and (is_dev_id(user.id) or is_admin(user))
+
+
+def accepting_orders() -> bool:
+    return bool(bot_flags.get("accepting", True))
+
+
+def topic_link(thread_id: int) -> str:
+    cid = str(WORK_GROUP_ID)
+    internal = cid[4:] if cid.startswith("-100") else cid.lstrip("-")
+    return f"https://t.me/c/{internal}/{thread_id}"
+
+
+def price_int(order) -> int:
+    try:
+        return int(order.get("price") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def settings_reply_kb(user):
+    row2 = [kbtn(S_STAT)]
+    if is_admin(user):
+        row2.append(kbtn(S_ADMIN, "primary"))
+    return ReplyKeyboardMarkup(
+        keyboard=[[kbtn(S_REQ), kbtn(S_MY)], row2, [kbtn(S_CLOSE, "danger")]],
+        resize_keyboard=True,
+        input_field_placeholder="⚙️ Настройки",
+    )
+
+
+def admin_reply_kb():
+    toggle = A_PAUSE if accepting_orders() else A_OPEN
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [kbtn(A_STAT), kbtn(A_ACTIVE)],
+            [kbtn(toggle), kbtn(A_CAST)],
+            [kbtn(A_DEVS), kbtn(A_BANS)],
+            [kbtn(A_CSV), kbtn(A_BACK)],
+        ],
+        resize_keyboard=True,
+        input_field_placeholder="🛡 Админ-панель",
+    )
+
+
+def cancel_input_kb():
+    return ReplyKeyboardMarkup(
+        keyboard=[[kbtn(CANCEL_INPUT, "danger")]],
+        resize_keyboard=True,
+        input_field_placeholder="Пришли ответ или нажми «Отмена»",
+    )
+
+
+async def send_settings_panel(bot: Bot, user, note: str = ""):
+    text = "⚙️ <b>Настройки</b>"
+    if is_admin(user):
+        text += "  ·  🛡 админ"
+    text += "\n<i>Панель открыта внизу 👇</i>"
+    if note:
+        text = f"{note}\n\n{text}"
+    await bot.send_message(
+        user.id, text, reply_markup=settings_reply_kb(user), parse_mode="HTML"
+    )
+
+
+async def send_admin_panel(bot: Bot, uid: int):
+    state = "🟢 приём заказов открыт" if accepting_orders() else "⏸ приём заказов на паузе"
+    await bot.send_message(
+        uid,
+        f"🛡 <b>Админ-панель</b>\n<i>{state}</i>",
+        reply_markup=admin_reply_kb(),
+        parse_mode="HTML",
+    )
+
+
+# ---------- реквизиты: проверка ----------
+# Номер карты проверяется по алгоритму Луна (ловит опечатки), телефон — по формату
+# СБП (+7 / 8 и 10 цифр), счёт — 20 цифр. Без хотя бы одного из них реквизиты не принимаются.
+PHONE_RE = re.compile(
+    r"(?<!\d)(?:\+7|8|7)[\s\-]*\(?\d{3}\)?[\s\-]*\d{3}[\s\-]*\d{2}[\s\-]*\d{2}(?!\d)"
+)
+CARD_RE = re.compile(r"(?<!\d)\d(?:[ \-]?\d){12,18}(?!\d)")
+ACCOUNT_RE = re.compile(r"(?<!\d)\d{20}(?!\d)")
+BANK_WORDS = (
+    "банк", "bank", "сбер", "тинькофф", "т-банк", "т банк", "тбанк", "tinkoff",
+    "альфа", "втб", "райф", "газпром", "озон", "ozon", "юмани", "yoomoney", "яндекс",
+    "мтс", "почта", "россельхоз", "открытие", "совком", "псб", "промсвяз", "мкб",
+    "уралсиб", "ак барс", "хоум", "вайлдберриз", "дом.рф",
+)
+
+
+def luhn_ok(num: str) -> bool:
+    total = 0
+    for i, ch in enumerate(reversed(num)):
+        d = int(ch)
+        if i % 2 == 1:
+            d *= 2
+            if d > 9:
+                d -= 9
+        total += d
+    return total % 10 == 0
+
+
+def fmt_card(digits: str) -> str:
+    return " ".join(digits[i : i + 4] for i in range(0, len(digits), 4))
+
+
+def fmt_phone(digits: str) -> str:
+    return f"+7 {digits[1:4]} {digits[4:7]}-{digits[7:9]}-{digits[9:11]}"
+
+
+def check_requisites(text):
+    """Проверка реквизитов. Возвращает (ошибки, предупреждения, найденное)."""
+    errors, warnings, found = [], [], []
+    text = (text or "").strip()
+    if len(text) < 10:
+        return ["Слишком коротко — укажи номер карты или телефон для СБП."], [], []
+    if len(text) > MAX_REQUISITES_LEN:
+        return [f"Слишком длинно — до {MAX_REQUISITES_LEN} символов."], [], []
+
+    for m in PHONE_RE.finditer(text):
+        digits = re.sub(r"\D", "", m.group())
+        if digits[0] == "8":
+            digits = "7" + digits[1:]
+        found.append(f"📱 СБП / телефон: <code>{fmt_phone(digits)}</code>")
+    rest = PHONE_RE.sub(lambda m: " " * len(m.group()), text)
+
+    for m in ACCOUNT_RE.finditer(rest):
+        found.append(f"🏦 Счёт: <code>{m.group()}</code>")
+    rest = ACCOUNT_RE.sub(lambda m: " " * len(m.group()), rest)
+
+    for m in CARD_RE.finditer(rest):
+        digits = re.sub(r"\D", "", m.group())
+        if luhn_ok(digits):
+            found.append(f"💳 Карта: <code>{fmt_card(digits)}</code>")
+        else:
+            errors.append(
+                f"Номер карты …{digits[-4:]} не проходит проверку — похоже на опечатку в цифрах."
+            )
+
+    if not found and not errors:
+        errors.append(
+            "Не нашёл номер карты, телефон для СБП или счёт (20 цифр)."
+            " Цифры пиши подряд или группами."
+        )
+    if not errors:
+        low = text.lower()
+        if not re.search(r"[A-Za-zА-Яа-яЁё]{2,}", text):
+            warnings.append("Добавь имя получателя и банк — клиенты охотнее платят, когда видят, кому.")
+        elif not any(w in low for w in BANK_WORDS):
+            warnings.append("Не вижу название банка — клиенту будет проще, если его указать.")
+    return errors, warnings, found
+
+
+def requisites_problem(dev_id):
+    """None, если у исполнителя есть нормальные реквизиты; иначе — что не так."""
+    text = dev_requisites.get(dev_id)
+    if not text:
+        return MSG_NO_REQUISITES
+    errors, _, _ = check_requisites(text)
+    if errors:
+        return (
+            "💳 Сохранённые реквизиты не прошли проверку: "
+            + " ".join(errors)
+            + " Обнови их: бот → ⚙️ Настройки → 💳 Реквизиты."
+        )
+    return None
+
+
+def requisites_link_kb():
+    username = bot_info.get("username")
+    if not username:
+        return None
+    return kb([[
+        btn("💳 Добавить реквизиты", url=f"https://t.me/{username}?start=requisites", style="primary")
+    ]])
+
+
+async def show_requisites(bot: Bot, uid: int):
+    saved = dev_requisites.get(uid)
+    if saved:
+        errors, warnings, found = check_requisites(saved)
+        if errors:
+            status = ["⚠️ <b>Проверка не пройдена:</b>"] + [f"▪️ {e}" for e in errors]
+            status.append("<i>Обнови реквизиты, иначе превью не отправится.</i>")
+        else:
+            status = ["✅ <b>Проверка пройдена</b>"] + found + [f"⚠️ {w}" for w in warnings]
+        text = (
+            "💳 <b>Твои реквизиты</b>\n\n"
+            f"<code>{esc(saved)}</code>\n\n"
+            + "\n".join(status)
+            + "\n\n<i>Бот сам отправит их клиенту вместе с превью.</i>"
+        )
+        row = [
+            btn("✏️ Изменить", "set_req_edit", style="primary"),
+            btn("🗑 Удалить", "set_req_del", style="danger"),
+        ]
+    else:
+        text = (
+            "💳 <b>Реквизиты не сохранены</b>\n"
+            "<i>Сохрани их — и бот будет отправлять их клиентам сам, "
+            "вместе с превью. Без реквизитов превью отправить нельзя.</i>"
+        )
+        row = [btn("➕ Добавить", "set_req_edit", style="success")]
+    await bot.send_message(uid, text, reply_markup=kb([row]), parse_mode="HTML")
+
+
+# ---------- заказы и статистика исполнителя ----------
+async def show_my_orders(bot: Bot, uid: int):
+    active = [o for o in orders.values() if o["status"] == "active"]
+    mine = [o for o in active if o.get("dev_id") == uid]
+    free = [o for o in active if o.get("dev_id") is None]
+
+    def line(o):
+        return (
+            f"▪️ <a href=\"{topic_link(o['thread_id'])}\">№{o['no']}</a>"
+            f" · {esc(str(o['price']))} ₽ · {SHORT_STEPS[o['stage']]}"
+        )
+
+    lines = ["📋 <b>Мои заказы</b>\n"]
+    lines += [line(o) for o in mine[:15]] or ["<i>Активных нет</i>"]
+    lines.append("\n🟢 <b>Свободные</b>")
+    lines += [line(o) for o in free[:15]] or ["<i>Свободных нет</i>"]
+    await bot.send_message(
+        uid, "\n".join(lines), parse_mode="HTML", disable_web_page_preview=True
+    )
+
+
+async def show_my_stats(bot: Bot, uid: int):
+    now = now_ts()
+    done = [o for o in orders.values() if o.get("dev_id") == uid and o["status"] == "done"]
+    week = [o for o in done if now - o.get("updated", 0) <= 7 * 86400]
+    work = [
+        o for o in orders.values() if o["status"] == "active" and o.get("dev_id") == uid
+    ]
+    text = (
+        "📊 <b>Моя статистика</b>\n\n"
+        f"✅ Выдано всего: <b>{len(done)}</b> · {sum(price_int(o) for o in done)} ₽\n"
+        f"🗓 За 7 дней: <b>{len(week)}</b> · {sum(price_int(o) for o in week)} ₽\n"
+        f"🔧 Сейчас в работе: <b>{len(work)}</b>"
+    )
+    await bot.send_message(uid, text, parse_mode="HTML")
+
+
+# ---------- админ: статистика, список, экспорт ----------
+async def show_admin_stats(bot: Bot, uid: int):
+    now = now_ts()
+    allo = list(orders.values())
+    done = [o for o in allo if o["status"] == "done"]
+    cancelled = [o for o in allo if o["status"] == "cancelled"]
+    active = [o for o in allo if o["status"] == "active"]
+
+    def new_since(days):
+        return len([o for o in allo if now - o.get("created", 0) <= days * 86400])
+
+    top = {}
+    for o in done:
+        name = o.get("dev_name") or "—"
+        top[name] = top.get(name, 0) + 1
+    top_lines = [
+        f"▪️ {esc(n)} — {c}" for n, c in sorted(top.items(), key=lambda x: -x[1])[:5]
+    ] or ["<i>пока нет</i>"]
+    text = (
+        "📊 <b>Статистика</b>\n\n"
+        f"📦 Всего заказов: <b>{len(allo)}</b>\n"
+        f"🟢 Активных: <b>{len(active)}</b> · ✅ выдано: <b>{len(done)}</b>"
+        f" · ✖ отменено: <b>{len(cancelled)}</b>\n"
+        f"💰 Выручка (выдано): <b>{sum(price_int(o) for o in done)} ₽</b>\n\n"
+        f"🆕 Новых: сутки <b>{new_since(1)}</b> · неделя <b>{new_since(7)}</b>"
+        f" · месяц <b>{new_since(30)}</b>\n"
+        f"👥 Клиентов в заказах: <b>{len({o['user_id'] for o in allo})}</b>"
+        f" · запускали бота: <b>{len(known_users)}</b>\n"
+        f"🚫 В бане: <b>{len(banned)}</b>\n\n"
+        "🏆 <b>Топ исполнителей</b>\n" + "\n".join(top_lines)
+    )
+    await bot.send_message(uid, text, parse_mode="HTML")
+
+
+async def show_admin_active(bot: Bot, uid: int):
+    active = sorted(
+        (o for o in orders.values() if o["status"] == "active"), key=lambda o: o["created"]
+    )
+    lines = [f"🗂 <b>Активные заказы ({len(active)})</b>\n"]
+    for o in active[:25]:
+        dev = esc(o.get("dev_name") or "свободен")
+        lines.append(
+            f"▪️ <a href=\"{topic_link(o['thread_id'])}\">№{o['no']}</a>"
+            f" · {esc(str(o['price']))} ₽ · {SHORT_STEPS[o['stage']]} · {dev}"
+        )
+    if not active:
+        lines.append("<i>Активных заказов нет</i>")
+    elif len(active) > 25:
+        lines.append(f"… и ещё {len(active) - 25}")
+    await bot.send_message(
+        uid, "\n".join(lines), parse_mode="HTML", disable_web_page_preview=True
+    )
+
+
+def csv_safe(value) -> str:
+    """Защита от формул в Excel: значения, начинающиеся с = + - @, экранируем."""
+    text = "" if value is None else str(value)
+    return "'" + text if text[:1] in ("=", "+", "-", "@", "\t", "\r") else text
+
+
+async def send_orders_csv(bot: Bot, uid: int):
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(
+        ["№", "создан", "обновлён", "статус", "шаг", "цена", "id клиента",
+         "юзернейм", "имя клиента", "id исполнителя", "исполнитель"]
+    )
+    for o in sorted(orders.values(), key=lambda x: x["no"]):
+        writer.writerow([
+            o["no"], fmt_ts(o.get("created")), fmt_ts(o.get("updated")), o["status"],
+            o["stage"], csv_safe(o.get("price")), o["user_id"],
+            csv_safe(o.get("client_username")), csv_safe(o.get("client_name")),
+            o.get("dev_id") or "", csv_safe(o.get("dev_name")),
+        ])
+    data = buf.getvalue().encode("utf-8-sig")
+    await bot.send_document(
+        uid,
+        BufferedInputFile(data, filename="orders.csv"),
+        caption=f"📥 Заказов: {len(orders)}",
+    )
+
+
+# ---------- админ: исполнители ----------
+async def show_devs(bot: Bot, uid: int):
+    lines = [f"👥 <b>Исполнители ({len(DEV_IDS)})</b>\n"]
+    rows = []
+    for d in DEV_IDS:
+        name = await get_dev_name(bot, d)
+        crown = " 👑" if d == OWNER_ID else ""
+        lines.append(f"▪️ {esc(name)}{crown} · <code>{d}</code>")
+        if d in extra_devs:
+            rows.append([btn(f"➖ {name}", f"adm_devrm_{d}", style="danger")])
+    rows.append([btn("➕ Добавить исполнителя", "adm_devadd", style="success")])
+    await bot.send_message(uid, "\n".join(lines), reply_markup=kb(rows), parse_mode="HTML")
+
+
+# ---------- админ: баны ----------
+async def show_bans(bot: Bot, uid: int):
+    rows = [[btn(f"🔓 Разбанить {b}", f"adm_unban_{b}")] for b in sorted(banned)[:20]]
+    rows.append([btn("➕ Забанить по ID", "adm_banadd", style="danger")])
+    text = f"🚫 <b>Баны ({len(banned)})</b>\n<i>Забаненные не могут пользоваться ботом.</i>"
+    await bot.send_message(uid, text, reply_markup=kb(rows), parse_mode="HTML")
+
+
+# ---------- рассылка ----------
+async def run_broadcast(bot: Bot, admin_id: int, text: str):
+    ok = fail = 0
+    for uid in [u for u in list(known_users) if u not in banned and u != admin_id]:
+        try:
+            await bot.send_message(uid, text, disable_web_page_preview=True)
+            ok += 1
+        except TelegramRetryAfter as e:
+            await asyncio.sleep(e.retry_after + 1)
+            try:
+                await bot.send_message(uid, text, disable_web_page_preview=True)
+                ok += 1
+            except Exception:
+                fail += 1
+        except Exception:
+            fail += 1
+        await asyncio.sleep(0.06)
+    try:
+        await bot.send_message(
+            admin_id, f"📢 Рассылка завершена\n✅ Доставлено: {ok}\n⚠️ Не доставлено: {fail}"
+        )
+    except Exception:
+        pass
+
+
+# ---------- обработчики ----------
+def settings_filter(m: Message) -> bool:
+    user = m.from_user
+    if user is None or not m.text:
+        return False
+    if m.text in ADMIN_LABELS:
+        return is_admin(user)
+    if m.text in DEV_LABELS:
+        return is_staff(user)
+    return False
+
+
+@router.message(Command("settings"), F.chat.type == "private")
+async def cmd_settings(message: Message, bot: Bot):
+    if is_staff(message.from_user):
+        settings_wait.pop(message.from_user.id, None)
+        await send_settings_panel(bot, message.from_user)
+
+
+@router.callback_query(F.data == "menu_settings")
+async def cb_menu_settings(callback: CallbackQuery, bot: Bot):
+    if not is_staff(callback.from_user):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    await callback.answer()
+    settings_wait.pop(callback.from_user.id, None)
+    await send_settings_panel(bot, callback.from_user)
+
+
+@router.message(F.chat.type == "private", settings_filter)
+async def settings_buttons(message: Message, bot: Bot):
+    user, text, uid = message.from_user, message.text, message.from_user.id
+    settings_wait.pop(uid, None)  # переход по меню отменяет незаконченный ввод
+    req_pending.pop(uid, None)
+
+    if text == S_REQ:
+        await show_requisites(bot, uid)
+    elif text == S_MY:
+        await show_my_orders(bot, uid)
+    elif text == S_STAT:
+        await show_my_stats(bot, uid)
+    elif text == S_ADMIN:
+        await send_admin_panel(bot, uid)
+    elif text == S_CLOSE:
+        await bot.send_message(uid, "Панель закрыта. Открыть снова — /settings", reply_markup=ReplyKeyboardRemove())
+    elif text == A_BACK:
+        await send_settings_panel(bot, user)
+    elif text == A_STAT:
+        await show_admin_stats(bot, uid)
+    elif text == A_ACTIVE:
+        await show_admin_active(bot, uid)
+    elif text in (A_PAUSE, A_OPEN):
+        bot_flags["accepting"] = text == A_OPEN
+        save_state()
+        await send_admin_panel(bot, uid)
+    elif text == A_CAST:
+        settings_wait[uid] = {"kind": "cast"}
+        await message.answer(
+            f"📢 Пришли текст рассылки (до {MAX_BROADCAST_LEN} символов).\n"
+            f"Получат все, кто запускал бота: <b>{len(known_users - banned)}</b>.",
+            reply_markup=cancel_input_kb(),
+            parse_mode="HTML",
+        )
+    elif text == A_DEVS:
+        await show_devs(bot, uid)
+    elif text == A_BANS:
+        await show_bans(bot, uid)
+    elif text == A_CSV:
+        await send_orders_csv(bot, uid)
+
+
+@router.message(
+    F.chat.type == "private",
+    lambda m: m.from_user is not None
+    and m.from_user.id in settings_wait
+    and not (m.text or "").startswith("/"),
+)
+async def settings_input(message: Message, bot: Bot):
+    user = message.from_user
+    uid = user.id
+    wait = settings_wait.get(uid)
+    text = (message.text or "").strip()
+
+    if text == CANCEL_INPUT:
+        settings_wait.pop(uid, None)
+        req_pending.pop(uid, None)
+        await send_settings_panel(bot, user, note="↩️ Отменено")
+        return
+    if not text:
+        await message.answer("Пришли ответ текстом или нажми «Отмена».")
+        return
+
+    kind = wait["kind"]
+    if kind == "req":
+        errors, warnings, found = check_requisites(text)
+        if errors:
+            await message.answer(
+                "⚠️ <b>Не сохранил — проверь реквизиты:</b>\n"
+                + "\n".join(f"▪️ {e}" for e in errors)
+                + "\n\n<i>Пришли исправленный вариант или нажми «Отмена».</i>",
+                parse_mode="HTML",
+            )
+            return
+        req_pending[uid] = text
+        lines = ["💳 <b>Проверь реквизиты</b>", "", f"<code>{esc(text)}</code>", ""]
+        lines += found
+        lines += [f"⚠️ {w}" for w in warnings]
+        lines += ["", "Сохранить? Бот будет отправлять их клиентам сам."]
+        await message.answer(
+            "\n".join(lines),
+            reply_markup=kb([[
+                btn("✅ Сохранить", "set_req_ok", style="success"),
+                btn("✏️ Ввести заново", "set_req_redo"),
+            ]]),
+            parse_mode="HTML",
+        )
+        return
+
+    if not is_admin(user):  # дальше — только админские режимы
+        settings_wait.pop(uid, None)
+        return
+
+    if kind == "cast":
+        if len(text) > MAX_BROADCAST_LEN:
+            await message.answer(f"Слишком длинно — до {MAX_BROADCAST_LEN} символов.")
+            return
+        settings_wait.pop(uid, None)
+        broadcast_pending[uid] = text
+        count = len(known_users - banned - {uid})
+        await message.answer(
+            f"📢 <b>Предпросмотр</b>\n\n{esc(text)}\n\nОтправить <b>{count}</b> получателям?",
+            reply_markup=kb([[
+                btn(f"✅ Отправить ({count})", "adm_castgo", style="success"),
+                btn("✖ Отмена", "adm_castno", style="danger"),
+            ]]),
+            parse_mode="HTML",
+        )
+        return
+
+    if kind in ("adddev", "ban"):
+        if not text.isdigit() or not (5 <= len(text) <= 15):
+            await message.answer("Нужен числовой ID (например 123456789). Попробуй ещё раз.")
+            return
+        target = int(text)
+        settings_wait.pop(uid, None)
+        if kind == "adddev":
+            if target in DEV_IDS:
+                note = "Он уже исполнитель"
+            else:
+                DEV_IDS.append(target)
+                extra_devs.append(target)
+                save_state()
+                note = f"✅ Исполнитель <code>{target}</code> добавлен"
+            await send_admin_panel(bot, uid)
+            await message.answer(note, parse_mode="HTML")
+            await show_devs(bot, uid)
+        else:
+            if is_dev_id(target) or target == uid:
+                note = "⛔ Исполнителей и админа банить нельзя"
+            else:
+                banned.add(target)
+                save_state()
+                note = f"🚫 <code>{target}</code> забанен"
+            await send_admin_panel(bot, uid)
+            await message.answer(note, parse_mode="HTML")
+            await show_bans(bot, uid)
+
+
+# --- кнопки под сообщениями настроек ---
+async def ask_requisites(bot: Bot, uid: int):
+    settings_wait[uid] = {"kind": "req"}
+    req_pending.pop(uid, None)
+    await bot.send_message(
+        uid,
+        "💳 Пришли реквизиты <b>одним сообщением</b>: номер карты или телефон для СБП,"
+        " имя получателя и банк.\n"
+        "<i>Например: +7 999 123-45-67 · Иван И. · Т-Банк</i>\n\n"
+        "Я проверю номер и покажу, как это выглядит, — потом нажмёшь «Сохранить».",
+        reply_markup=cancel_input_kb(),
+        parse_mode="HTML",
+    )
+
+
+@router.callback_query(F.data == "set_req_edit")
+async def cb_req_edit(callback: CallbackQuery, bot: Bot):
+    if not is_staff(callback.from_user):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    await callback.answer()
+    await ask_requisites(bot, callback.from_user.id)
+
+
+@router.callback_query(F.data == "set_req_ok")
+async def cb_req_ok(callback: CallbackQuery, bot: Bot):
+    if not is_staff(callback.from_user):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    uid = callback.from_user.id
+    text = req_pending.pop(uid, None)
+    if not text:
+        await callback.answer("Это устарело — пришли реквизиты заново", show_alert=True)
+        return
+    settings_wait.pop(uid, None)
+    dev_requisites[uid] = text
+    save_state()
+    await callback.answer("Сохранено ✅")
+    await safe_delete(callback.message)
+    await send_settings_panel(bot, callback.from_user, note="✅ Реквизиты сохранены")
+    await show_requisites(bot, uid)
+
+
+@router.callback_query(F.data == "set_req_redo")
+async def cb_req_redo(callback: CallbackQuery, bot: Bot):
+    if not is_staff(callback.from_user):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    await callback.answer()
+    await safe_delete(callback.message)
+    await ask_requisites(bot, callback.from_user.id)
+
+
+@router.callback_query(F.data == "set_req_del")
+async def cb_req_del(callback: CallbackQuery, bot: Bot):
+    if not is_staff(callback.from_user):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    dev_requisites.pop(callback.from_user.id, None)
+    save_state()
+    await callback.answer("Реквизиты удалены")
+    try:
+        await callback.message.delete()
+    except Exception:
+        pass
+    await show_requisites(bot, callback.from_user.id)
+
+
+async def admin_cb_guard(callback: CallbackQuery) -> bool:
+    if not is_admin(callback.from_user):
+        await callback.answer("Нет доступа", show_alert=True)
+        return False
+    return True
+
+
+@router.callback_query(F.data == "adm_castgo")
+async def cb_cast_go(callback: CallbackQuery, bot: Bot):
+    if not await admin_cb_guard(callback):
+        return
+    text = broadcast_pending.pop(callback.from_user.id, None)
+    if not text:
+        await callback.answer("Рассылка устарела", show_alert=True)
+        return
+    await callback.answer("Запускаю…")
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    task = asyncio.create_task(run_broadcast(bot, callback.from_user.id, text))
+    bg_tasks.add(task)
+    task.add_done_callback(bg_tasks.discard)
+
+
+@router.callback_query(F.data == "adm_castno")
+async def cb_cast_no(callback: CallbackQuery):
+    if not await admin_cb_guard(callback):
+        return
+    broadcast_pending.pop(callback.from_user.id, None)
+    await callback.answer("Отменено")
+    try:
+        await callback.message.delete()
+    except Exception:
+        pass
+
+
+@router.callback_query(F.data == "adm_devadd")
+async def cb_dev_add(callback: CallbackQuery, bot: Bot):
+    if not await admin_cb_guard(callback):
+        return
+    await callback.answer()
+    settings_wait[callback.from_user.id] = {"kind": "adddev"}
+    await bot.send_message(
+        callback.from_user.id,
+        "👥 Пришли <b>числовой ID</b> нового исполнителя.\n"
+        "<i>Узнать ID можно у бота @userinfobot.</i>",
+        reply_markup=cancel_input_kb(),
+        parse_mode="HTML",
+    )
+
+
+@router.callback_query(F.data.startswith("adm_devrm_"))
+async def cb_dev_rm(callback: CallbackQuery, bot: Bot):
+    if not await admin_cb_guard(callback):
+        return
+    target = int(callback.data.split("_")[2])
+    if target == OWNER_ID or target not in extra_devs:
+        await callback.answer("Этого исполнителя убрать нельзя", show_alert=True)
+        return
+    busy = [o for o in orders.values() if o["status"] == "active" and o.get("dev_id") == target]
+    if busy:
+        await callback.answer(
+            f"У него активных заказов: {len(busy)}. Сначала передай их.", show_alert=True
+        )
+        return
+    extra_devs.remove(target)
+    if target in DEV_IDS:
+        DEV_IDS.remove(target)
+    dev_names.pop(target, None)
+    save_state()
+    await callback.answer("Исполнитель убран")
+    try:
+        await callback.message.delete()
+    except Exception:
+        pass
+    await show_devs(bot, callback.from_user.id)
+
+
+@router.callback_query(F.data == "adm_banadd")
+async def cb_ban_add(callback: CallbackQuery, bot: Bot):
+    if not await admin_cb_guard(callback):
+        return
+    await callback.answer()
+    settings_wait[callback.from_user.id] = {"kind": "ban"}
+    await bot.send_message(
+        callback.from_user.id,
+        "🚫 Пришли <b>числовой ID</b> пользователя, которого нужно забанить.\n"
+        "<i>ID клиента есть в карточке заказа и в истории.</i>",
+        reply_markup=cancel_input_kb(),
+        parse_mode="HTML",
+    )
+
+
+@router.callback_query(F.data.startswith("adm_unban_"))
+async def cb_unban(callback: CallbackQuery, bot: Bot):
+    if not await admin_cb_guard(callback):
+        return
+    target = int(callback.data.split("_")[2])
+    banned.discard(target)
+    save_state()
+    await callback.answer("Разбанен")
+    try:
+        await callback.message.delete()
+    except Exception:
+        pass
+    await show_bans(bot, callback.from_user.id)
+
+
+
 # ===================== КЛИЕНТ: МЕНЮ И ОФОРМЛЕНИЕ =====================
 
 
 @router.message(Command("start"), F.chat.type == "private")
 async def cmd_start(message: Message, bot: Bot):
+    is_admin(message.from_user)  # привязывает админа при первом входе
+    parts = (message.text or "").split(maxsplit=1)
+    payload = parts[1].strip() if len(parts) > 1 else ""
+    if payload in ("settings", "requisites") and is_staff(message.from_user):
+        await send_settings_panel(bot, message.from_user)
+        if payload == "requisites":
+            await show_requisites(bot, message.from_user.id)
+        return
     if drafts.pop(message.chat.id, None) is not None:
         await remove_reply_kb(bot, message.chat.id)
     await show_main_menu(bot, message.chat.id)
@@ -749,6 +1628,19 @@ async def show_has_active_order(bot: Bot, user_id: int):
     )
 
 
+async def send_orders_closed(bot: Bot, user_id: int):
+    await bot.send_message(
+        user_id,
+        "⏸ <b>Приём заказов временно закрыт</b>\n"
+        "<i>Новости и открытие — в нашем канале 👇</i>",
+        reply_markup=kb([
+            [btn("📢 Наш канал", url=CHANNEL_URL, style="primary")],
+            [btn("🏠 Главное меню", "menu_home")],
+        ]),
+        parse_mode="HTML",
+    )
+
+
 # Выбор тарифа
 @router.callback_query(F.data == "menu_order")
 async def cb_menu_order(callback: CallbackQuery, bot: Bot):
@@ -757,6 +1649,11 @@ async def cb_menu_order(callback: CallbackQuery, bot: Bot):
 
     if user_id in user_active:
         await show_has_active_order(bot, user_id)
+        await leave_screen(callback)
+        return
+
+    if not accepting_orders() and not is_dev_id(user_id):
+        await send_orders_closed(bot, user_id)
         await leave_screen(callback)
         return
 
@@ -859,6 +1756,10 @@ async def cb_start_upload(callback: CallbackQuery, bot: Bot):
 
     if user_id in user_active:
         await show_has_active_order(bot, user_id)
+        await leave_screen(callback)
+        return
+    if not accepting_orders() and not is_dev_id(user_id):
+        await send_orders_closed(bot, user_id)
         await leave_screen(callback)
         return
 
@@ -1026,6 +1927,9 @@ async def cb_draft_send(callback: CallbackQuery, bot: Bot):
     if user_id in user_active:
         await callback.answer("У тебя уже есть активный заказ", show_alert=True)
         return
+    if not accepting_orders() and not is_dev_id(user_id):
+        await callback.answer("Приём заказов временно закрыт", show_alert=True)
+        return
     wait = ORDER_COOLDOWN - (time.monotonic() - last_order_ts.get(user_id, -1e9))
     if wait > 0:
         await callback.answer(
@@ -1079,21 +1983,17 @@ async def cb_draft_send(callback: CallbackQuery, bot: Bot):
 
 
 def next_step_text(order) -> str:
-    """Что делать сейчас. Статус реквизитов показываем только если они не отправлены —
-    об успешной отправке сообщает отдельная пометка сверху, дублей нет."""
+    """Что делать сейчас — подсказка под статусом в панели."""
     stage = order["stage"]
     if order["status"] != "active":
         return "🗑 Тему можно удалить"
     if order["dev_id"] is None:
         return "👉 Возьми заказ"
     if stage <= 2:
-        return "👉 Сделай превью и отправь клиенту"
+        return "👉 Сделай превью и нажми «🎬 Отправить превью»"
     if stage == 3:
-        text = "👉 Когда деньги придут — нажми «💰 Оплата получена»"
-        if not order.get("pay_msg_id"):
-            text = "⚠️ Реквизиты клиенту ещё не отправлены\n" + text
-        return text
-    return "👉 Отправь клиенту готовый файл"
+        return "👉 Жди оплату. Деньги пришли — нажми «💰 Оплата получена»"
+    return "👉 Нажми «📦 Отправить файл клиенту»"
 
 
 def build_topic_text(order) -> str:
@@ -1123,41 +2023,30 @@ def build_topic_text(order) -> str:
 
 
 def topic_kb(order):
+    """Inline-кнопки. Нужны только там, где панели под строкой ввода ещё нет:
+    свободный заказ («Взять»), завершённый («Удалить тему») и запасная панель /panel."""
     no, stage = order["no"], order["stage"]
     if order["status"] != "active":
         return kb([[btn("🗑 Удалить тему", f"d_close_{no}", style="danger")]])
 
-    rows = []
     if order["dev_id"] is None:
-        rows.append([btn("🙋 Взять заказ", f"d_take_{no}", style="success")])
-    else:
-        if stage <= 2:
-            rows.append([btn("🎬 Отправить превью", f"d_preview_{no}", style="primary")])
-        elif stage == 3:
-            sent = bool(order.get("pay_msg_id"))
-            paid = btn("💰 Оплата получена", f"d_paid_{no}", style="success")
-            req_row = [
-                btn(
-                    "💳 Реквизиты ещё раз" if sent else "💳 Реквизиты",
-                    f"d_req_{no}",
-                    style=None if sent else "primary",
-                )
-            ]
-            if dev_requisites.get(order["dev_id"]):
-                req_row.append(btn("✏️ Изменить", f"d_reqnew_{no}"))
-            if sent:
-                rows += [[paid], req_row]
-            else:
-                rows += [req_row, [paid]]
-            rows.append([btn("🎬 Другое превью", f"d_preview_{no}")])
-        else:
-            rows.append([btn("📦 Отправить файл клиенту", f"d_final_{no}", style="success")])
-        rows.append([
-            btn("🔁 Передать", f"d_xfer_{no}"),
-            btn("❌ Закрыть", f"d_close_{no}", style="danger"),
+        return kb([
+            [btn("🙋 Взять заказ", f"d_take_{no}", style="success")],
+            [btn("❌ Закрыть", f"d_close_{no}", style="danger")],
         ])
-    if order["dev_id"] is None:
-        rows.append([btn("❌ Закрыть", f"d_close_{no}", style="danger")])
+
+    rows = []
+    if stage <= 2:
+        rows.append([btn("🎬 Отправить превью", f"d_preview_{no}", style="primary")])
+    elif stage == 3:
+        rows.append([btn("💰 Оплата получена", f"d_paid_{no}", style="success")])
+        rows.append([btn("🎬 Другое превью", f"d_preview_{no}")])
+    else:
+        rows.append([btn("📦 Отправить файл клиенту", f"d_final_{no}", style="success")])
+    rows.append([
+        btn("🔁 Передать", f"d_xfer_{no}"),
+        btn("❌ Закрыть", f"d_close_{no}", style="danger"),
+    ])
     return kb(rows)
 
 
@@ -1271,36 +2160,147 @@ async def log_history(bot: Bot, order, event: str):
         logging.exception("Не удалось записать историю заказа №%s", order.get("no"))
 
 
-async def delete_panel(bot: Bot, order):
-    mid = order.pop("panel_msg_id", None)
-    if mid:
-        try:
-            await bot.delete_message(WORK_GROUP_ID, mid)
-        except Exception:
-            pass
+# ---------- панель исполнителя под строкой ввода ----------
+# Когда заказ взят, в его теме у исполнителя выезжает панель кнопок — там же, где
+# пишутся сообщения. Она личная (selective): видит только тот, за кем закреплён заказ.
+# Нажатие кнопки приходит в тему обычным сообщением — бот его обрабатывает и удаляет.
 
 
-async def send_panel(bot: Bot, order, note: str = ""):
-    """«Пульт» внизу темы: старый удаляется, новое сообщение с подсказкой и
-    кнопками текущего шага всегда оказывается последним — листать вверх не надо."""
-    await delete_panel(bot, order)
+def panel_rows(order, upload=None):
+    """Кнопки панели: [[(текст, стиль), ...], ...]. upload — идёт загрузка файлов."""
+    if upload:
+        return [[(P_SEND, "success")], [(P_CANCEL, "danger")]]
     stage = order["stage"]
-    head = f"{progress_bar(stage)} {stage}/{TOTAL_STEPS} · {SHORT_STEPS[stage]}"
-    parts = [note, head, next_step_text(order)] if note else [head, next_step_text(order)]
-    text = "\n".join(parts)
+    if stage <= 2:
+        rows = [[(P_PREVIEW, "primary")]]
+    elif stage == 3:
+        rows = [[(P_PAID, "success")], [(P_PREVIEW2, None)]]
+    else:
+        rows = [[(P_FINAL, "success")]]
+    rows.append([(P_XFER, None), (P_INFO, None)])
+    rows.append([(P_CLOSE, "danger")])
+    return rows
+
+
+def panel_kb(order, upload=None):
+    rows = [[kbtn(t, st) for t, st in row] for row in panel_rows(order, upload)]
+    if upload:
+        hint = "Пришли файлы и нажми «✅ Отправить клиенту»"
+    else:
+        hint = f"№{order['no']} · текст отсюда уйдёт клиенту"
+    return ReplyKeyboardMarkup(
+        keyboard=rows,
+        resize_keyboard=True,
+        selective=True,
+        input_field_placeholder=hint[:64],
+    )
+
+
+def available_labels(order):
+    """Какие кнопки сейчас должны быть на панели (с учётом идущей загрузки)."""
+    session = dev_sessions.get(order["thread_id"])
+    upload = session["kind"] if session else None
+    return {t for row in panel_rows(order, upload) for t, _ in row}
+
+
+def panel_lock(no):
+    lock = panel_locks.get(no)
+    if lock is None:
+        lock = panel_locks[no] = asyncio.Lock()
+    return lock
+
+
+async def send_panel(bot: Bot, order, note: str = "", upload=None, count: int = 0):
+    """Показывает панель заказа внизу темы и возвращает id сообщения.
+
+    • взят — исполнителю открывается панель под строкой ввода;
+    • свободен / завершён — обычные кнопки «Взять» / «Удалить тему»;
+    • если панель была у другого (передача, очередь, выдача) — она у него закрывается.
+    Новое сообщение отправляется ДО удаления старого: клавиатура не пропадает."""
+    async with panel_lock(order["no"]):
+        return await _send_panel(bot, order, note, upload, count)
+
+
+async def _send_panel(bot: Bot, order, note: str, upload, count: int):
+    thread_id = order["thread_id"]
+    active = order["status"] == "active"
+    dev_id = order.get("dev_id") if active else None
+    if not dev_id:
+        upload = None
+    holder = order.get("kb_dev")
+
+    # 1) Панель осталась у прежнего исполнителя — убираем (событие пишем туда же)
+    note_used = False
+    if holder and holder != dev_id:
+        text = note or "🔓 Панель закрыта"
+        if f"user?id={holder}" not in text:
+            text += f" · {mention(holder, await get_dev_name(bot, holder))}"
+        try:
+            await tg_call(
+                bot.send_message,
+                chat_id=WORK_GROUP_ID,
+                message_thread_id=thread_id,
+                text=text[:4096],
+                reply_markup=ReplyKeyboardRemove(selective=True),
+                parse_mode="HTML",
+            )
+            note_used = bool(note)
+        except Exception:
+            logging.exception("Не удалось убрать панель (заказ №%s)", order["no"])
+
+    # 2) Основное сообщение с панелью
+    stage = order["stage"]
+    lines = []
+    if note and not note_used:
+        lines.append(note)
+    if upload:
+        lines.append(session_text(upload, count))
+        markup = panel_kb(order, upload)
+    else:
+        lines.append(f"{progress_bar(stage)} {stage}/{TOTAL_STEPS} · {SHORT_STEPS[stage]}")
+        lines.append(next_step_text(order))
+        markup = panel_kb(order) if dev_id else topic_kb(order)
+    if dev_id and not any(f"user?id={dev_id}" in line for line in lines):
+        lines.append(f"👨‍💻 {mention(dev_id, order.get('dev_name') or f'ID {dev_id}')}")
+
     try:
         sent = await tg_call(
             bot.send_message,
             chat_id=WORK_GROUP_ID,
-            message_thread_id=order["thread_id"],
-            text=text[:4096],
-            reply_markup=topic_kb(order),
+            message_thread_id=thread_id,
+            text="\n".join(lines)[:4096],
+            reply_markup=markup,
             parse_mode="HTML",
         )
-        order["panel_msg_id"] = sent.message_id
-        save_state()
     except Exception:
-        logging.exception("Не удалось отправить пульт (заказ №%s)", order["no"])
+        logging.exception("Не удалось отправить панель (заказ №%s)", order["no"])
+        return None
+
+    old = order.get("panel_msg_id")
+    order["panel_msg_id"] = sent.message_id
+    order["panel_v"] = 2
+    order["kb_dev"] = dev_id  # у кого сейчас открыта панель (None — ни у кого)
+    save_state()
+    if old:
+        try:
+            await bot.delete_message(WORK_GROUP_ID, old)
+        except Exception:
+            pass
+    return sent.message_id
+
+
+async def refresh_panel(bot: Bot, order, note: str = ""):
+    """Переотправляет панель с учётом идущей загрузки (если клавиатура пропала/устарела)."""
+    session = dev_sessions.get(order["thread_id"])
+    upload = None
+    if session and session["dev_id"] == order.get("dev_id"):
+        upload = session["kind"]
+    mid = await send_panel(
+        bot, order, note=note, upload=upload,
+        count=len(session["messages"]) if upload else 0,
+    )
+    if upload and mid:
+        session["prompt_id"] = mid
 
 
 async def create_order(bot: Bot, user, price) -> dict:
@@ -1631,7 +2631,7 @@ async def c_request_requisites(callback: CallbackQuery, bot: Bot):
         await callback.answer("Исполнитель уже получил запрос — реквизиты скоро придут.")
         return
     saved = dev_requisites.get(order["dev_id"]) if order["dev_id"] else None
-    if saved:
+    if saved and not requisites_problem(order["dev_id"]):
         await callback.answer("Отправляю реквизиты…")
         ok = await send_requisites(bot, order, saved)
         if ok:
@@ -1643,6 +2643,14 @@ async def c_request_requisites(callback: CallbackQuery, bot: Bot):
         order,
         note=f"💳 {who_text(order)}, клиент просит реквизиты",
     )
+    if order["dev_id"]:
+        await temp_notice(
+            bot,
+            order["thread_id"],
+            requisites_problem(order["dev_id"]) or MSG_NO_REQUISITES,
+            markup=requisites_link_kb(),
+            ttl=60,
+        )
     await callback.answer(
         "✅ Попросил исполнителя прислать реквизиты — они придут сюда.",
         show_alert=True,
@@ -1692,7 +2700,7 @@ async def c_wait(callback: CallbackQuery):
 async def dev_guard(callback: CallbackQuery, no: int):
     """Проверяет, что кнопку нажал разработчик и заказ существует."""
     dev_id = callback.from_user.id
-    if dev_id not in DEV_IDS:
+    if not is_dev_id(dev_id):
         await callback.answer(
             f"⛔ Твоего ID ({dev_id}) нет в списке исполнителей",
             show_alert=True,
@@ -1751,6 +2759,11 @@ async def d_take(callback: CallbackQuery, bot: Bot):
     await send_panel(
         bot, order, note=f"🙋 Взял: {mention(dev.id, dev.full_name)}"
     )
+    problem = requisites_problem(dev.id)
+    if problem:  # сразу подсказываем, пока клиент ещё ждёт превью
+        await temp_notice(
+            bot, order["thread_id"], problem, markup=requisites_link_kb(), ttl=60
+        )
     await log_history(bot, order, f"взят · {esc(dev.full_name)}")
     if advance:
         await safe_push_client_status(bot, order)
@@ -1762,68 +2775,55 @@ async def d_take(callback: CallbackQuery, bot: Bot):
 def session_text(kind: str, count: int, dev_id=None) -> str:
     if kind == "preview":
         return (
-            "🎬 Пришли видео превью и нажми «Отправить»\n"
+            "🎬 Пришли видео превью — можно несколько файлов\n"
             f"📎 Файлов: <b>{count}</b>\n"
-            "<i># в начале сообщения — заметка, клиенту не уйдёт</i>"
-        )
-    if kind == "final":
-        return (
-            "📦 Пришли готовый файл (лучше документом) и нажми «Отправить»\n"
-            f"📎 Файлов: <b>{count}</b>\n"
+            "Потом нажми «✅ Отправить клиенту» внизу.\n"
             "<i># в начале сообщения — заметка, клиенту не уйдёт</i>"
         )
     return (
-        "💳 Пришли реквизиты одним сообщением — отправлю клиенту и сохраню.\n"
-        "<i>Постоянные реквизиты можно хранить в теме «💳 Реквизиты».</i>"
+        "📦 Пришли готовый файл (лучше документом)\n"
+        f"📎 Файлов: <b>{count}</b>\n"
+        "Потом нажми «✅ Отправить клиенту» внизу.\n"
+        "<i># в начале сообщения — заметка, клиенту не уйдёт</i>"
     )
 
 
-def session_kb(kind: str, no: int):
-    cancel = btn("✖ Отмена", f"d_sessno_{no}", style="danger")
-    if kind == "req":
-        return kb([[cancel]])
-    return kb([[btn("✅ Отправить", f"d_send_{no}", style="success"), cancel]])
-
-
-async def start_dev_session(bot: Bot, order, kind: str, dev_id: int):
+async def start_dev_session(bot: Bot, order, kind: str, dev_id: int) -> bool:
+    """Открывает загрузку: панель внизу меняется на «Отправить клиенту / Отменить»."""
     thread_id = order["thread_id"]
-    old = dev_sessions.pop(thread_id, None)
-    if old and old.get("prompt_id"):
-        try:
-            await bot.delete_message(WORK_GROUP_ID, old["prompt_id"])
-        except Exception:
-            pass
+    dev_sessions.pop(thread_id, None)
     session_batcher.drop(thread_id)
-    await delete_panel(bot, order)  # внизу темы остаётся только окно загрузки
-
-    sent = await tg_call(
-        bot.send_message,
-        chat_id=WORK_GROUP_ID,
-        message_thread_id=thread_id,
-        text=session_text(kind, 0, dev_id),
-        reply_markup=session_kb(kind, order["no"]),
-        parse_mode="HTML",
-    )
-    dev_sessions[thread_id] = {
+    session = {
         "kind": kind,
         "dev_id": dev_id,
         "order_no": order["no"],
         "messages": [],
-        "prompt_id": sent.message_id,
+        "prompt_id": None,
     }
+    dev_sessions[thread_id] = session  # до отправки панели — файлы не потеряются
+    mid = await send_panel(bot, order, upload=kind)
+    if mid is None:
+        dev_sessions.pop(thread_id, None)
+        return False
+    session["prompt_id"] = mid
+    return True
 
 
 async def flush_session_count(bot: Bot, thread_id: int, messages: list):
-    """Обновляет счётчик принятых файлов в карточке загрузки."""
+    """Обновляет счётчик принятых файлов в сообщении с панелью загрузки."""
     session = dev_sessions.get(thread_id)
-    if not session:
+    if not session or not session.get("prompt_id"):
         return
+    text = session_text(session["kind"], len(session["messages"]))
+    order = orders.get(session["order_no"])
+    if order and order.get("dev_id"):
+        who = mention(order["dev_id"], order.get("dev_name") or f"ID {order['dev_id']}")
+        text += f"\n👨‍💻 {who}"
     try:
         await bot.edit_message_text(
             chat_id=WORK_GROUP_ID,
             message_id=session["prompt_id"],
-            text=session_text(session["kind"], len(session["messages"]), session["dev_id"]),
-            reply_markup=session_kb(session["kind"], session["order_no"]),
+            text=text,
             parse_mode="HTML",
         )
     except Exception:
@@ -1874,116 +2874,88 @@ async def send_requisites(bot: Bot, order, text: str) -> bool:
     return True
 
 
-@router.callback_query(F.data.startswith("d_preview_"))
-async def d_preview(callback: CallbackQuery, bot: Bot):
-    order = await dev_guard_assignee(callback, int(callback.data.split("_")[2]))
-    if not order:
-        return
-    if order["stage"] not in (2, 3):
-        await callback.answer("Превью сейчас отправить нельзя", show_alert=True)
-        return
-    await callback.answer()
-    await start_dev_session(bot, order, "preview", callback.from_user.id)
+# Действия исполнителя. Их вызывают и кнопки панели под строкой ввода, и inline-кнопки
+# (свободные заказы, запасная панель /panel). Каждое действие возвращает None, если всё
+# прошло, или текст ошибки.
 
 
-@router.callback_query(F.data.startswith("d_final_"))
-async def d_final(callback: CallbackQuery, bot: Bot):
-    order = await dev_guard_assignee(callback, int(callback.data.split("_")[2]))
-    if not order:
-        return
-    if order["stage"] != 4:
-        await callback.answer(
-            "Готовый заказ можно отправить только после оплаты", show_alert=True
-        )
-        return
-    await callback.answer()
-    await start_dev_session(bot, order, "final", callback.from_user.id)
+def assignee_error(order, dev_id):
+    if not is_dev_id(dev_id):
+        return f"⛔ Твоего ID ({dev_id}) нет в списке исполнителей"
+    if order["status"] != "active":
+        return "Заказ уже завершён"
+    if order["dev_id"] is None:
+        return "Сначала возьми заказ в работу"
+    if order["dev_id"] != dev_id:
+        return MSG_OTHER_DEV
+    return None
 
 
-@router.callback_query(F.data.startswith("d_req_"))
-async def d_requisites(callback: CallbackQuery, bot: Bot):
-    order = await dev_guard_assignee(callback, int(callback.data.split("_")[2]))
-    if not order:
-        return
-    if order["stage"] != 3:
-        await callback.answer("Реквизиты отправляются после превью", show_alert=True)
-        return
-    dev_id = callback.from_user.id
-    text = dev_requisites.get(dev_id)
-    if not text:
-        await callback.answer()
-        await start_dev_session(bot, order, "req", dev_id)
-        return
-    await callback.answer("Отправляю реквизиты…")
-    ok = await send_requisites(bot, order, text)
-    await refresh_topic_card(bot, order)
-    await send_panel(
+async def tell_dev(bot: Bot, order, err: str):
+    """Ошибка исполнителю: короткая подсказка в теме, которая сама пропадёт."""
+    is_req = err.startswith("💳")
+    await temp_notice(
         bot,
-        order,
-        note="✅ Реквизиты отправлены" if ok else "⚠️ Реквизиты не отправились",
+        order["thread_id"],
+        err,
+        markup=requisites_link_kb() if is_req else None,
+        ttl=30 if is_req else 10,
     )
 
 
-@router.callback_query(F.data.startswith("d_reqnew_"))
-async def d_requisites_new(callback: CallbackQuery, bot: Bot):
-    order = await dev_guard_assignee(callback, int(callback.data.split("_")[2]))
-    if not order:
-        return
-    if order["stage"] != 3:
-        await callback.answer("Реквизиты отправляются после превью", show_alert=True)
-        return
-    await callback.answer()
-    await start_dev_session(bot, order, "req", callback.from_user.id)
+async def act_start_upload(bot: Bot, order, dev_id: int, kind: str):
+    err = assignee_error(order, dev_id)
+    if err:
+        return err
+    if kind == "preview":
+        if order["stage"] not in (2, 3):
+            return "Превью сейчас отправить нельзя"
+        problem = requisites_problem(dev_id)
+        if problem:  # реквизиты едут клиенту вместе с превью — без них не начинаем
+            return problem
+    elif order["stage"] != 4:
+        return "Готовый заказ можно отправить только после оплаты"
+    if not await start_dev_session(bot, order, kind, dev_id):
+        return "⚠️ Не получилось открыть загрузку — попробуй ещё раз"
+    return None
 
 
-@router.callback_query(F.data.startswith("d_sessno_"))
-async def d_session_cancel(callback: CallbackQuery, bot: Bot):
-    order = await dev_guard(callback, int(callback.data.split("_")[2]))
-    if not order:
-        return
-    session = dev_sessions.get(order["thread_id"])
-    if session and session["dev_id"] != callback.from_user.id:
-        await callback.answer("Это не твоя загрузка", show_alert=True)
-        return
-    dev_sessions.pop(order["thread_id"], None)
-    session_batcher.drop(order["thread_id"])
-    await callback.answer("Отменено")
-    try:
-        await callback.message.delete()
-    except Exception:
-        pass
-    if order["status"] == "active":
-        await send_panel(bot, order, note="↩️ Отменено.")
-
-
-@router.callback_query(F.data.startswith("d_send_"))
-async def d_send_to_client(callback: CallbackQuery, bot: Bot):
-    order = await dev_guard_assignee(callback, int(callback.data.split("_")[2]))
-    if not order:
-        return
+async def act_cancel_upload(bot: Bot, order, dev_id: int):
     thread_id = order["thread_id"]
     session = dev_sessions.get(thread_id)
-    if (
-        not session
-        or session["dev_id"] != callback.from_user.id
-        or session["kind"] not in ("preview", "final")
-    ):
-        await callback.answer("Загрузка не найдена — нажми кнопку заново", show_alert=True)
-        return
+    if session and session["dev_id"] != dev_id and not is_owner(dev_id):
+        return "Это не твоя загрузка"
+    dev_sessions.pop(thread_id, None)
+    session_batcher.drop(thread_id)
+    await send_panel(bot, order, note="↩️ Загрузка отменена")
+    return None
+
+
+async def act_send_upload(bot: Bot, order, dev_id: int):
+    err = assignee_error(order, dev_id)
+    if err:
+        return err
+    thread_id = order["thread_id"]
+    session = dev_sessions.get(thread_id)
+    if not session or session["dev_id"] != dev_id or session["kind"] not in ("preview", "final"):
+        return "Загрузка не найдена — начни заново"
     kind = session["kind"]
     if (kind == "preview" and order["stage"] not in (2, 3)) or (
         kind == "final" and order["stage"] != 4
     ):
-        await callback.answer("Этот шаг уже неактуален — нажми кнопку заново", show_alert=True)
         dev_sessions.pop(thread_id, None)
-        return
+        session_batcher.drop(thread_id)
+        await send_panel(bot, order)
+        return "Этот шаг уже неактуален — панель обновлена"
     if not session["messages"]:
-        await callback.answer("Сначала пришли файл в эту тему", show_alert=True)
-        return
+        return "Сначала пришли файл в эту тему"
+    if kind == "preview":
+        problem = requisites_problem(dev_id)
+        if problem:
+            return problem
 
     dev_sessions.pop(thread_id, None)
     session_batcher.drop(thread_id)
-    await callback.answer("Отправляю клиенту…")
 
     prev_stage = order["stage"]
     old_pay = order.get("pay_msg_id")
@@ -1996,15 +2968,9 @@ async def d_send_to_client(callback: CallbackQuery, bot: Bot):
         order["stage"] = prev_stage
         order["pay_msg_id"] = old_pay
         dev_sessions[thread_id] = session
-        return
+        return "⚠️ Не получилось отправить клиенту — файлы сохранены, нажми «Отправить» ещё раз"
 
     order["updated"] = now_ts()
-    # Окно загрузки удаляется — вместо него приходит новое чёткое сообщение
-    try:
-        await callback.message.delete()
-    except Exception:
-        pass
-
     if kind == "final":
         finish_order(order, "done")
         note = "✅ <b>Заказ выдан</b> 🎉"
@@ -2015,13 +2981,91 @@ async def d_send_to_client(callback: CallbackQuery, bot: Bot):
                 await bot.delete_message(order["user_id"], old_pay)
             except Exception:
                 pass
-        saved = dev_requisites.get(callback.from_user.id)
+        saved = dev_requisites.get(dev_id)
         sent_req = await send_requisites(bot, order, saved) if saved else False
-        note = "✅ <b>Превью отправлено</b>" + (" · 💳 реквизиты тоже" if sent_req else "")
+        note = "✅ <b>Превью отправлено</b>" + (
+            " · 💳 реквизиты тоже" if sent_req else " · ⚠️ реквизиты не ушли"
+        )
     save_state()
     await refresh_topic_card(bot, order)
     await send_panel(bot, order, note=note)
     await log_history(bot, order, "выдан" if kind == "final" else "превью отправлено")
+    return None
+
+
+async def act_paid(bot: Bot, order, dev_id: int):
+    err = assignee_error(order, dev_id)
+    if err:
+        return err
+    if order["stage"] != 3:
+        return "Сначала отправь клиенту превью"
+    order["stage"] = 4
+    order["updated"] = now_ts()
+    save_state()
+    await refresh_topic_card(bot, order)
+    await safe_push_client_status(bot, order)
+    await send_panel(bot, order, note="💰 <b>Оплата получена</b>")
+    await log_history(bot, order, "оплата получена")
+    return None
+
+
+# --- inline-кнопки (свободные заказы, запасная панель /panel, старые панели) ---
+
+
+@router.callback_query(F.data.startswith("d_preview_"))
+async def d_preview(callback: CallbackQuery, bot: Bot):
+    order = await dev_guard_assignee(callback, int(callback.data.split("_")[2]))
+    if not order:
+        return
+    await callback.answer()
+    err = await act_start_upload(bot, order, callback.from_user.id, "preview")
+    if err:
+        await tell_dev(bot, order, err)
+
+
+@router.callback_query(F.data.startswith("d_final_"))
+async def d_final(callback: CallbackQuery, bot: Bot):
+    order = await dev_guard_assignee(callback, int(callback.data.split("_")[2]))
+    if not order:
+        return
+    await callback.answer()
+    err = await act_start_upload(bot, order, callback.from_user.id, "final")
+    if err:
+        await tell_dev(bot, order, err)
+
+
+@router.callback_query(F.data.startswith("d_req_"))
+@router.callback_query(F.data.startswith("d_reqnew_"))
+async def d_requisites_moved(callback: CallbackQuery):
+    """Кнопки реквизитов из старых панелей: теперь реквизиты живут в настройках."""
+    await callback.answer(
+        "💳 Реквизиты теперь в ⚙️ Настройки (личка с ботом). Бот сам отправит их"
+        " клиенту вместе с превью.",
+        show_alert=True,
+    )
+
+
+@router.callback_query(F.data.startswith("d_sessno_"))
+async def d_session_cancel(callback: CallbackQuery, bot: Bot):
+    order = await dev_guard(callback, int(callback.data.split("_")[2]))
+    if not order:
+        return
+    await callback.answer("Отменено")
+    if order["status"] == "active":
+        err = await act_cancel_upload(bot, order, callback.from_user.id)
+        if err:
+            await tell_dev(bot, order, err)
+
+
+@router.callback_query(F.data.startswith("d_send_"))
+async def d_send_to_client(callback: CallbackQuery, bot: Bot):
+    order = await dev_guard_assignee(callback, int(callback.data.split("_")[2]))
+    if not order:
+        return
+    await callback.answer("Отправляю клиенту…")
+    err = await act_send_upload(bot, order, callback.from_user.id)
+    if err:
+        await tell_dev(bot, order, err)
 
 
 @router.callback_query(F.data.startswith("d_paid_"))
@@ -2029,29 +3073,104 @@ async def d_paid(callback: CallbackQuery, bot: Bot):
     order = await dev_guard_assignee(callback, int(callback.data.split("_")[2]))
     if not order:
         return
-    if order["stage"] != 3:
-        await callback.answer("Сначала отправь клиенту превью", show_alert=True)
-        return
-
-    order["stage"] = 4
-    order["updated"] = now_ts()
-    save_state()
     await callback.answer("Оплата отмечена ✅")
-    await refresh_topic_card(bot, order)
-    await safe_push_client_status(bot, order)
-    await send_panel(
-        bot,
-        order,
-        note="💰 <b>Оплата получена</b>",
-    )
-    await log_history(bot, order, "оплата получена")
+    err = await act_paid(bot, order, callback.from_user.id)
+    if err:
+        await tell_dev(bot, order, err)
+
+
+# --- кнопки панели под строкой ввода ---
+
+
+async def handle_panel_label(message: Message, bot: Bot, order, label: str) -> bool:
+    """Нажатие кнопки панели. True — сообщение обработано (клиенту оно не уходит)."""
+    dev_id = message.from_user.id
+    if not is_dev_id(dev_id):
+        return False
+    dev_names[dev_id] = message.from_user.full_name
+    await safe_delete(message)  # нажатие не остаётся в теме
+
+    thread_id = order["thread_id"]
+    no = order["no"]
+    if order["status"] != "active":
+        await temp_notice(bot, thread_id, "⚠️ Заказ уже завершён.")
+        return True
+
+    # Клавиатура на экране устарела (бот перезапускался, этап сменился) — обновляем её
+    stale = order.get("dev_id") == dev_id and label not in available_labels(order)
+
+    err = None
+    try:
+        if label == P_INFO:
+            await temp_notice(
+                bot, thread_id, build_topic_text(order) + "\n\n" + next_step_text(order), ttl=25
+            )
+        elif label == P_XFER:
+            if order["dev_id"] is None or not can_transfer(order, dev_id):
+                err = MSG_OTHER_DEV
+            else:
+                rows = await xfer_rows(bot, order, ephemeral=True)
+                await temp_notice(
+                    bot, thread_id, f"🔁 Кому передать заказ №{no}?", markup=kb(rows), ttl=120
+                )
+        elif label == P_CLOSE:
+            await temp_notice(
+                bot,
+                thread_id,
+                f"❌ Закрыть заказ №{no}?\nТема удалится, клиент получит уведомление.",
+                markup=kb([[
+                    btn("✅ Да, закрыть", f"d_closeyes_{no}", style="danger"),
+                    btn("↩️ Отмена", f"d_closeno_{no}_x"),
+                ]]),
+                ttl=60,
+            )
+        elif stale:
+            err = "Кнопка устарела — обновил панель"
+        else:
+            err = assignee_error(order, dev_id)
+            if not err:
+                if label in (P_PREVIEW, P_PREVIEW2):
+                    err = await act_start_upload(bot, order, dev_id, "preview")
+                elif label == P_FINAL:
+                    err = await act_start_upload(bot, order, dev_id, "final")
+                elif label == P_PAID:
+                    err = await act_paid(bot, order, dev_id)
+                elif label == P_SEND:
+                    err = await act_send_upload(bot, order, dev_id)
+                elif label == P_CANCEL:
+                    err = await act_cancel_upload(bot, order, dev_id)
+    except Exception:
+        logging.exception("Ошибка кнопки панели «%s» (заказ №%s)", label, no)
+        err = "⚠️ Что-то пошло не так — попробуй ещё раз"
+
+    if err:
+        await tell_dev(bot, order, err)
+    if stale and ping_allowed("panel", no, 3):
+        await refresh_panel(bot, order)
+    return True
 
 
 # --- передача заказа другому разработчику ---
 
 
 def can_transfer(order, dev_id: int) -> bool:
-    return dev_id == order["dev_id"] or dev_id == OWNER_ID
+    return dev_id == order["dev_id"] or is_owner(dev_id)
+
+
+async def xfer_rows(bot: Bot, order, ephemeral: bool = False):
+    """Кнопки выбора исполнителя. ephemeral — короткое окно, которое «Отмена» просто убирает."""
+    rows = []
+    for dev_id in DEV_IDS:
+        if dev_id == order["dev_id"]:
+            continue
+        name = await get_dev_name(bot, dev_id)
+        rows.append([btn(f"👨‍💻 {name}", f"d_xferto_{order['no']}_{dev_id}")])
+    rows.append([btn("🔓 Вернуть в общую очередь", f"d_xferq_{order['no']}")])
+    if ephemeral:
+        rows.append([btn("✖ Отмена", f"d_xferback_{order['no']}_x")])
+    else:
+        rows.append([btn("↩️ Назад", f"d_xferback_{order['no']}")])
+    return rows
 
 
 @router.callback_query(F.data.startswith("d_xfer_"))
@@ -2067,14 +3186,7 @@ async def d_transfer_menu(callback: CallbackQuery, bot: Bot):
         return
 
     await callback.answer()
-    rows = []
-    for dev_id in DEV_IDS:
-        if dev_id == order["dev_id"]:
-            continue
-        name = await get_dev_name(bot, dev_id)
-        rows.append([btn(f"👨‍💻 {name}", f"d_xferto_{order['no']}_{dev_id}")])
-    rows.append([btn("🔓 Вернуть в общую очередь", f"d_xferq_{order['no']}")])
-    rows.append([btn("↩️ Назад", f"d_xferback_{order['no']}")])
+    rows = await xfer_rows(bot, order)
     try:
         await callback.message.edit_reply_markup(reply_markup=kb(rows))
     except Exception:
@@ -2086,6 +3198,10 @@ async def d_transfer_back(callback: CallbackQuery):
     order = await dev_guard(callback, int(callback.data.split("_")[2]))
     if not order:
         return
+    if callback.data.endswith("_x"):  # короткое окно выбора — просто убираем
+        await safe_delete(callback.message)
+        await callback.answer()
+        return
     try:
         await callback.message.edit_reply_markup(reply_markup=topic_kb(order))
     except Exception:
@@ -2094,14 +3210,10 @@ async def d_transfer_back(callback: CallbackQuery):
 
 
 async def reset_dev_session(bot: Bot, order):
-    """При передаче заказа незавершённая загрузка старого исполнителя сбрасывается."""
-    session = dev_sessions.pop(order["thread_id"], None)
+    """При передаче заказа незавершённая загрузка старого исполнителя сбрасывается
+    (старую панель заменит send_panel)."""
+    dev_sessions.pop(order["thread_id"], None)
     session_batcher.drop(order["thread_id"])
-    if session and session.get("prompt_id"):
-        try:
-            await bot.delete_message(WORK_GROUP_ID, session["prompt_id"])
-        except Exception:
-            pass
 
 
 @router.callback_query(F.data.startswith("d_xferto_"))
@@ -2131,13 +3243,24 @@ async def d_transfer_to(callback: CallbackQuery, bot: Bot):
     save_state()
 
     await callback.answer("Заказ передан")
+    await safe_delete(callback.message)
     await reset_dev_session(bot, order)
     await refresh_topic_card(bot, order)
+    # Панель закроется у старого исполнителя и откроется у нового
     await send_panel(
         bot,
         order,
         note=f"🔁 {mention(old_dev, old_name)} → {mention(new_dev, new_name)}",
     )
+    problem = requisites_problem(new_dev)
+    if problem and order["stage"] <= 3:
+        await temp_notice(
+            bot,
+            order["thread_id"],
+            f"{mention(new_dev, new_name)}, {problem}",
+            markup=requisites_link_kb(),
+            ttl=60,
+        )
     await log_history(bot, order, f"передан: {esc(old_name)} → {esc(new_name)}")
 
 
@@ -2164,8 +3287,10 @@ async def d_transfer_to_queue(callback: CallbackQuery, bot: Bot):
     save_state()
 
     await callback.answer("Заказ возвращён в очередь")
+    await safe_delete(callback.message)
     await reset_dev_session(bot, order)
     await refresh_topic_card(bot, order)
+    # Панель закроется у прежнего исполнителя, заказ снова получит кнопку «Взять»
     await send_panel(bot, order, note=f"🔓 {mention(old_dev, old_name)} вернул заказ в очередь")
     await log_history(bot, order, f"в очередь · {esc(old_name)}")
     if regress:
@@ -2196,6 +3321,10 @@ async def d_close_ask(callback: CallbackQuery):
 async def d_close_no(callback: CallbackQuery):
     order = await dev_guard(callback, int(callback.data.split("_")[2]))
     if not order:
+        return
+    if callback.data.endswith("_x"):  # короткое окно подтверждения — просто убираем
+        await safe_delete(callback.message)
+        await callback.answer("Действие отменено.")
         return
     try:
         await callback.message.edit_reply_markup(reply_markup=topic_kb(order))
@@ -2243,38 +3372,6 @@ async def d_close_yes(callback: CallbackQuery, bot: Bot):
 # ===================== РАЗРАБОТЧИКИ: СООБЩЕНИЯ В ТЕМЕ =====================
 
 
-REQUISITES_INTRO = (
-    "💳 <b>Реквизиты</b>\n\n"
-    "Пришли сюда текст реквизитов (карта / СБП, имя, банк) — я сохраню их для тебя"
-    " и буду отправлять клиентам сам. У каждого исполнителя свои.\n\n"
-    "Чтобы заменить — просто пришли новые. Чтобы стереть — напиши «удалить»."
-)
-
-
-async def handle_requisites_topic(message: Message):
-    """Тема «Реквизиты»: текст исполнителя сохраняется как его реквизиты."""
-    uid = message.from_user.id
-    if uid not in DEV_IDS:
-        return
-    text = (message.text or "").strip()
-    if not text:
-        await message.reply("Пришли реквизиты текстом.")
-        return
-    if text.startswith("/"):
-        return
-    if text.lower() in ("удалить", "стереть", "delete"):
-        dev_requisites.pop(uid, None)
-        save_state()
-        await message.reply("🗑 Реквизиты удалены")
-        return
-    if len(text) > MAX_REQUISITES_LEN:
-        await message.reply(f"Слишком длинно — до {MAX_REQUISITES_LEN} символов.")
-        return
-    dev_requisites[uid] = text
-    save_state()
-    await message.reply("✅ Реквизиты сохранены — буду отправлять их клиентам сам")
-
-
 def find_order_by_thread(thread_id: int):
     no = thread_order.get(thread_id)
     if no:
@@ -2285,17 +3382,51 @@ def find_order_by_thread(thread_id: int):
     return None
 
 
+@router.message(Command("panel"), F.chat.id == WORK_GROUP_ID, F.message_thread_id)
+async def cmd_panel(message: Message, bot: Bot):
+    """/panel в теме заказа: исполнителю заново открывает панель под строкой ввода
+    (если она пропала), остальным (например, владельцу) — показывает кнопки управления."""
+    if message.from_user is None or not is_dev_id(message.from_user.id):
+        return
+    thread_id = message.message_thread_id
+    if thread_id in (service_topics.get("settings"), service_topics.get("history")):
+        return
+    order = find_order_by_thread(thread_id)
+    await safe_delete(message)
+    if not order:
+        return
+    if order["status"] != "active":
+        await temp_notice(bot, thread_id, "⚠️ Заказ уже завершён.")
+        return
+    dev_id = message.from_user.id
+    dev_names[dev_id] = message.from_user.full_name
+    if order["dev_id"] in (None, dev_id):
+        await refresh_panel(bot, order)
+    else:
+        await temp_notice(
+            bot,
+            thread_id,
+            f"🛠 Управление заказом №{order['no']}",
+            markup=topic_kb(order),
+            ttl=120,
+        )
+
+
 @router.message(F.chat.id == WORK_GROUP_ID, F.message_thread_id)
 async def dev_to_client_chat(message: Message, bot: Bot):
     if message.from_user is None or message.from_user.is_bot:
         return
 
     thread_id = message.message_thread_id
-    if thread_id == service_topics.get("requisites"):
-        await handle_requisites_topic(message)
-        return
+    if thread_id in (service_topics.get("settings"), service_topics.get("history")):
+        return  # служебные темы: бот там ничего не пересылает
     order = find_order_by_thread(thread_id)
     if not order:
+        return
+
+    # Кнопки панели под строкой ввода приходят сюда обычным текстом — клиенту не уходят
+    label = (message.text or "").strip()
+    if label in PANEL_LABELS and await handle_panel_label(message, bot, order, label):
         return
 
     if order["status"] != "active":
@@ -2303,52 +3434,19 @@ async def dev_to_client_chat(message: Message, bot: Bot):
         return
 
     dev_id = message.from_user.id
-
-    # Идёт ввод реквизитов: ждём текст, сохраняем и отправляем клиенту отдельно
     session = dev_sessions.get(thread_id)
-    if session and session["dev_id"] == dev_id and session["kind"] == "req":
-        text = (message.text or "").strip()
-        if not text or text.startswith("/"):
-            await message.reply("Пришли реквизиты обычным текстом одним сообщением.")
-            return
-        if len(text) > MAX_REQUISITES_LEN:
-            await message.reply(f"Слишком длинно — до {MAX_REQUISITES_LEN} символов.")
-            return
-        if order["stage"] != 3:
-            dev_sessions.pop(thread_id, None)
-            await message.reply("Сейчас реквизиты отправлять не нужно.")
-            return
-        dev_sessions.pop(thread_id, None)
-        dev_requisites[dev_id] = text
-        save_state()
-        if session.get("prompt_id"):
-            try:
-                await bot.delete_message(WORK_GROUP_ID, session["prompt_id"])
-            except Exception:
-                pass
-        ok = await send_requisites(bot, order, text)
-        try:
-            await message.delete()  # реквизиты не светим в теме
-        except Exception:
-            pass
-        await refresh_topic_card(bot, order)
-        await send_panel(
-            bot,
-            order,
-            note=(
-                "✅ Реквизиты отправлены и сохранены"
-                if ok
-                else "⚠️ Реквизиты не отправились"
-            ),
-        )
-        return
 
     # Команды и заметки для своих (текст, начинающийся с #) клиенту не уходят
     if message.text and message.text.startswith(("/", "#")):
         return
 
     # Идёт загрузка превью/готового заказа: файлы собираем, а не пересылаем
-    if session and session["dev_id"] == dev_id and session["kind"] != "req" and is_uploadable(message):
+    if (
+        session
+        and session["dev_id"] == dev_id
+        and session["kind"] in ("preview", "final")
+        and is_uploadable(message)
+    ):
         session["messages"].append(message)
         session_batcher.add(thread_id, message, SESSION_COUNT_DELAY, bot)
         return
@@ -2398,7 +3496,17 @@ class AntiFlood(BaseMiddleware):
         user = event.from_user
         if user is None or user.is_bot:
             return None
-        if user.id in DEV_IDS:
+        if user.id in banned and not is_dev_id(user.id):
+            if isinstance(event, CallbackQuery):
+                try:
+                    await event.answer()
+                except Exception:
+                    pass
+            return None
+        if chat.type == "private" and user.id not in known_users and len(known_users) < 100000:
+            known_users.add(user.id)
+            save_state()
+        if is_dev_id(user.id):
             return await handler(event, data)
 
         now = time.monotonic()
@@ -2498,26 +3606,57 @@ async def main():
             continue
         try:
             await refresh_topic_card(bot, order)  # убирает старые кнопки с карточки
-            if not order.get("panel_msg_id"):
+            if order.get("panel_v") != 2:  # один раз переводим старые панели на новую
                 await send_panel(bot, order)
         except Exception:
             logging.exception("Не удалось обновить тему заказа №%s", order["no"])
+    try:
+        me = await bot.get_me()
+        bot_info["username"] = me.username
+    except Exception:
+        logging.exception("Не удалось получить имя бота")
+    if bot_info["settings_migrated"]:
+        # старую тему «Реквизиты» переименовываем в «Настройки», старую инструкцию убираем
+        try:
+            await bot.edit_forum_topic(
+                chat_id=WORK_GROUP_ID,
+                message_thread_id=service_topics["settings"],
+                name=SETTINGS_TOPIC_NAME,
+            )
+        except Exception:
+            logging.exception("Не удалось переименовать тему")
+        if bot_info["old_intro"]:
+            try:
+                await bot.delete_message(WORK_GROUP_ID, bot_info["old_intro"])
+            except Exception:
+                pass
+        bot_info["settings_migrated"] = False
+        save_state()
     for key, name in (
         ("history", HISTORY_TOPIC_NAME),
-        ("requisites", REQUISITES_TOPIC_NAME),
+        ("settings", SETTINGS_TOPIC_NAME),
         ("notes", NOTES_TOPIC_NAME),
     ):
         try:
             await ensure_service_topic(bot, key, name)
-            if key == "requisites" and not service_topics.get("requisites_intro"):
+            if key == "settings" and not service_topics.get("settings_intro"):
+                link = f"https://t.me/{bot_info['username']}?start=settings"
                 intro = await tg_call(
                     bot.send_message,
                     chat_id=WORK_GROUP_ID,
-                    message_thread_id=service_topics["requisites"],
-                    text=REQUISITES_INTRO,
+                    message_thread_id=service_topics["settings"],
+                    text=(
+                        "⚙️ <b>Настройки</b>\n\n"
+                        "Панель открывается в личке с ботом и выезжает снизу — как кнопки"
+                        " «Готово / Отменить»:\n"
+                        "▪️ 💳 реквизиты\n▪️ 📋 твои заказы\n▪️ 📊 статистика"
+                    ),
+                    reply_markup=kb([[btn("⚙️ Открыть настройки", url=link, style="primary")]])
+                    if bot_info["username"]
+                    else None,
                     parse_mode="HTML",
                 )
-                service_topics["requisites_intro"] = intro.message_id
+                service_topics["settings_intro"] = intro.message_id
                 save_state()
                 try:
                     await bot.pin_chat_message(
