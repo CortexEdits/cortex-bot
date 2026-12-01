@@ -6,6 +6,8 @@ import json
 import logging
 import os
 import re
+import shutil
+import sys
 import time
 from collections import deque
 from datetime import datetime, timedelta, timezone
@@ -31,6 +33,7 @@ from aiogram.types import (
     Message,
     ReplyKeyboardMarkup,
     ReplyKeyboardRemove,
+    WebAppInfo,
 )
 
 # ===================== НАСТРОЙКИ =====================
@@ -75,6 +78,17 @@ MSG_NOT_TAKEN = "Сначала возьми заказ — нажми «🙋 В
 MSG_OTHER_DEV = "⚠️ Заказ закреплён за другим исполнителем."
 CHANNEL_URL = "https://t.me/CortexEdits_off"  # наш канал с новостями и обновлениями
 PRIVATE_CHANNEL_TEXT = "🔒 Приватный канал — в скором времени будет!"
+
+# --- Мини-приложение ---
+# WEBAPP_URL — публичный адрес приложения, обязательно https:// (например https://app.site.ru).
+# Пока он не задан, бот работает как раньше, а кнопки «Открыть приложение» нет.
+# На Bothost адрес берётся сам из переменной DOMAIN (опция «Использовать домен»).
+WEBAPP_URL = os.getenv("WEBAPP_URL", "").strip().rstrip("/")
+_domain = os.getenv("DOMAIN", "").strip().rstrip("/")
+if not WEBAPP_URL and _domain:
+    WEBAPP_URL = "https://" + _domain.split("://")[-1]
+WEBAPP_HOST = os.getenv("WEBAPP_HOST", "0.0.0.0")
+WEBAPP_PORT = int(os.getenv("PORT") or os.getenv("WEBAPP_PORT") or "3000")
 
 # Требовать хотя бы 1 видео/фото в заявке (False — можно отправить только текст)
 REQUIRE_MEDIA = True
@@ -150,7 +164,9 @@ BLOCK_SECONDS = 60
 ORDER_COOLDOWN = 60  # пауза между созданием заказов одним клиентом (защита от спама темами)
 
 # Файл, где хранятся заказы (чтобы они не терялись при перезапуске бота)
-STATE_FILE = os.getenv("STATE_FILE", "bot_state.json")
+# На Bothost при обновлении сохраняется только папка /app/data — кладём заказы туда.
+DATA_DIR = os.getenv("DATA_DIR") or ("/app/data" if os.path.isdir("/app/data") else "")
+STATE_FILE = os.getenv("STATE_FILE") or os.path.join(DATA_DIR, "bot_state.json")
 
 TZ = timezone(timedelta(hours=3))  # время в «Моих заказах» — по Москве
 
@@ -198,6 +214,7 @@ bot_info = {"username": None, "settings_migrated": False, "old_intro": None}
 service_topics = {}  # {"history": thread_id, "notes": thread_id} — служебные темы
 req_pending = {}  # {user_id: текст} — реквизиты прошли проверку и ждут «Сохранить»
 panel_locks = {}  # {order_no: Lock} — чтобы панель заказа не дублировалась
+news_items = []  # новости и акции для мини-приложения (новые — первыми)
 
 router = Router()
 _create_lock = None
@@ -246,6 +263,7 @@ def save_state(durable: bool = False) -> bool:
         "users": sorted(known_users),
         "devs": list(extra_devs),
         "accepting": bool(bot_flags.get("accepting", True)),
+        "news": news_items,
     }
     tmp_path = STATE_FILE + ".tmp"
     try:
@@ -276,6 +294,20 @@ def requisites_on_disk(uid: int):
         return None
 
 
+def move_old_state():
+    """Первый запуск с папкой данных: переносим туда прежний bot_state.json."""
+    old = "bot_state.json"
+    if os.path.abspath(old) == os.path.abspath(STATE_FILE):
+        return
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(STATE_FILE)), exist_ok=True)
+        if os.path.isfile(old) and not os.path.exists(STATE_FILE):
+            shutil.copy2(old, STATE_FILE)
+            logging.info("Старые заказы перенесены в %s", STATE_FILE)
+    except OSError:
+        logging.exception("Не удалось перенести %s", old)
+
+
 def load_state():
     """Загружает заказы. Возвращает номера заказов, перенесённых из старого формата."""
     migrated = []
@@ -298,6 +330,7 @@ def load_state():
     banned.update(int(x) for x in data.get("banned") or [])
     known_users.update(int(x) for x in data.get("users") or [])
     bot_flags["accepting"] = bool(data.get("accepting", True))
+    news_items[:] = data.get("news") or []
     for d in data.get("devs") or []:
         d = int(d)
         if d not in extra_devs:
@@ -696,6 +729,10 @@ def main_menu_kb(user_id: int):
         [btn("⭐ Отзывы и работы", url=REVIEWS_URL)],
         [btn("🔒 Приватный канал", "menu_private")],
     ]
+    if WEBAPP_URL:
+        rows.insert(0, [InlineKeyboardButton(
+            text="📱 Открыть приложение", web_app=WebAppInfo(url=WEBAPP_URL)
+        )])
     if is_dev_id(user_id):
         rows.append([btn("⚙️ Настройки", "menu_settings")])
     return kb(rows)
@@ -1270,24 +1307,48 @@ def csv_safe(value) -> str:
     return "'" + text if text[:1] in ("=", "+", "-", "@", "\t", "\r") else text
 
 
-async def send_orders_csv(bot: Bot, uid: int):
+STATUS_NAMES = {"active": "Активен", "done": "Выдан", "cancelled": "Отменён"}
+
+
+def orders_csv_bytes() -> bytes:
+    """Таблица заказов для Excel: разделитель «;» и UTF-8 с меткой — открывается
+    по столбцам и без «кракозябр»."""
     buf = io.StringIO()
-    writer = csv.writer(buf)
-    writer.writerow(
-        ["№", "создан", "обновлён", "статус", "шаг", "цена", "id клиента",
-         "юзернейм", "имя клиента", "id исполнителя", "исполнитель"]
-    )
+    writer = csv.writer(buf, delimiter=";")
+    writer.writerow([
+        "№", "Создан", "Обновлён", "Статус", "Шаг", "Тариф, ₽", "ID клиента", "Юзернейм",
+        "Имя клиента", "ID исполнителя", "Исполнитель", "Тип эдита", "Формат", "Длина",
+        "Пожелания", "Ссылка", "Оценка", "Отзыв",
+    ])
+
+    def date(ts):
+        try:
+            return datetime.fromtimestamp(ts, TZ).strftime("%d.%m.%Y %H:%M")
+        except Exception:
+            return ""
+
     for o in sorted(orders.values(), key=lambda x: x["no"]):
+        app = o.get("app") or {}
+        review = o.get("review") or {}
+        kind = ""
+        if app:
+            kind = app.get("topic") if app.get("edit_type") == "other" else "Про технику"
         writer.writerow([
-            o["no"], fmt_ts(o.get("created")), fmt_ts(o.get("updated")), o["status"],
-            o["stage"], csv_safe(o.get("price")), o["user_id"],
-            csv_safe(o.get("client_username")), csv_safe(o.get("client_name")),
-            o.get("dev_id") or "", csv_safe(o.get("dev_name")),
+            o["no"], date(o.get("created")), date(o.get("updated")),
+            STATUS_NAMES.get(o["status"], o["status"]), SHORT_STEPS.get(o["stage"], o["stage"]),
+            csv_safe(o.get("price")), o["user_id"], csv_safe(o.get("client_username")),
+            csv_safe(o.get("client_name")), o.get("dev_id") or "", csv_safe(o.get("dev_name")),
+            csv_safe(kind), app.get("format", ""), app.get("length", ""),
+            csv_safe(app.get("wishes")), csv_safe(app.get("ref_link")),
+            review.get("stars", ""), csv_safe(review.get("comment")),
         ])
-    data = buf.getvalue().encode("utf-8-sig")
+    return buf.getvalue().encode("utf-8-sig")
+
+
+async def send_orders_csv(bot: Bot, uid: int):
     await bot.send_document(
         uid,
-        BufferedInputFile(data, filename="orders.csv"),
+        BufferedInputFile(orders_csv_bytes(), filename="orders.csv"),
         caption=f"📥 Заказов: {len(orders)}",
     )
 
@@ -1931,6 +1992,48 @@ async def cb_start_upload(callback: CallbackQuery, bot: Bot):
     await leave_screen(callback)
 
 
+def app_lines(app) -> list:
+    """Что клиент выбрал в мини-приложении — обычным текстом, по строке на пункт."""
+    if not app:
+        return []
+    if app.get("edit_type") == "other":
+        kind = f"Другой эдит: {app.get('topic') or '—'}"
+    else:
+        kind = "Эдит про технику"
+    lines = [f"🎯 {kind}", f"📐 {app.get('format')} · {app.get('length')}"]
+    if app.get("wishes"):
+        lines.append(f"📝 {app['wishes']}")
+    if app.get("ref_link"):
+        lines.append(f"🔗 {app['ref_link']}")
+    return lines
+
+
+async def start_app_draft(bot: Bot, user_id: int, price: str, app: dict):
+    """Клиент оформил заявку в мини-приложении: ждём от него исходники в чате."""
+    previous = drafts.get(user_id)
+    brief = "\n".join(esc(line) for line in app_lines(app))
+    # сначала пишем клиенту: если не получилось, заявку не заводим
+    await bot.send_message(
+        user_id,
+        f"📱 <b>Заявка из приложения</b> · {esc(price)} ₽\n\n"
+        f"<blockquote>{brief}</blockquote>\n"
+        "📥 <b>Теперь скинь исходники сюда</b> — видео, фото, музыку.\n"
+        "Когда закончишь — нажми «Готово».\n\n"
+        "💡 <i>Видео лучше файлом — без потери качества</i>",
+        reply_markup=upload_reply_kb(),
+        parse_mode="HTML",
+        disable_web_page_preview=True,
+    )
+    settings_wait.pop(user_id, None)  # иначе файлы попали бы в ввод настроек
+    drafts[user_id] = {
+        "price": price,
+        "messages": previous["messages"] if previous else [],
+        "summary_id": previous["summary_id"] if previous else None,
+        "ts": time.time(),
+        "app": app,
+    }
+
+
 def analyze_draft(messages):
     media = texts = 0
     wishes = []
@@ -2006,8 +2109,19 @@ async def draft_done(message: Message, bot: Bot):
     text = (
         "🔎 <b>Проверь заявку</b>\n\n"
         f"🎞 Файлов: <b>{media_count}</b>  ·  💰 Тариф: <b>{esc(str(draft['price']))} ₽</b>\n\n"
-        f"📝 <b>Пожелания</b>\n{format_wishes(wishes)}\n\n"
-        "<i>Чего-то не хватает? Пришли ещё и снова нажми «Готово».</i>"
+        + (
+            "<blockquote>"
+            + "\n".join(esc(line) for line in app_lines(draft["app"]))
+            + "</blockquote>\n\n"
+            if draft.get("app")
+            else ""
+        )
+        + (
+            ""
+            if draft.get("app") and not wishes
+            else f"📝 <b>Пожелания</b>\n{format_wishes(wishes)}\n\n"
+        )
+        + "<i>Чего-то не хватает? Пришли ещё и снова нажми «Готово».</i>"
     )
     sent = await message.answer(
         text,
@@ -2095,7 +2209,7 @@ async def cb_draft_send(callback: CallbackQuery, bot: Bot):
     await remove_reply_kb(bot, user_id)
 
     try:
-        order = await create_order(bot, callback.from_user, draft["price"])
+        order = await create_order(bot, callback.from_user, draft["price"], draft.get("app"))
     except Exception:
         logging.exception("Ошибка создания заказа для %s", user_id)
         last_order_ts.pop(user_id, None)
@@ -2166,6 +2280,9 @@ def build_topic_text(order) -> str:
         lines.append(f"👨‍💻 {mention(order['dev_id'], name)}")
     else:
         lines.append("🟢 Свободен")
+    if order.get("app"):
+        brief = "\n".join(esc(line) for line in app_lines(order["app"]))
+        lines.append(f"<blockquote>{brief}</blockquote>")
     return "\n".join(lines)
 
 
@@ -2455,7 +2572,7 @@ async def refresh_panel(bot: Bot, order, note: str = ""):
         session["prompt_id"] = mid
 
 
-async def create_order(bot: Bot, user, price) -> dict:
+async def create_order(bot: Bot, user, price, app=None) -> dict:
     """Создаёт заказ: тема в группе + карточка с кнопкой «Взять заказ»."""
     async with get_create_lock():
         no = counters["order"] + 1
@@ -2481,6 +2598,8 @@ async def create_order(bot: Bot, user, price) -> dict:
             "topic_msg_id": None,
             "status_msg_id": None,
         }
+        if app:
+            order["app"] = app
         try:
             await refresh_topic_card(bot, order)
         except Exception:
@@ -2739,28 +2858,30 @@ async def c_cancel_yes(callback: CallbackQuery, bot: Bot):
 
     finish_order(order, "cancelled")
     await callback.answer("Заказ отменён")
+    await after_client_cancel(bot, order, callback.message.message_id)
+
+
+async def after_client_cancel(bot: Bot, order, screen_msg_id=None):
+    """Всё, что происходит после отмены клиентом (кнопкой в боте или в приложении)."""
+    user_id = order["user_id"]
     await log_history(bot, order, "отменён клиентом")
 
-    for msg_id in {
-        order.get("status_msg_id"),
-        order.get("pay_msg_id"),
-        callback.message.message_id,
-    }:
+    for msg_id in {order.get("status_msg_id"), order.get("pay_msg_id"), screen_msg_id}:
         if msg_id:
-            try:
-                await bot.delete_message(callback.from_user.id, msg_id)
-            except Exception:
-                pass
-    await bot.send_message(
-        callback.from_user.id,
-        f"✖ <b>Заказ №{order['no']} отменён</b>\nСпасибо, что заглянул. Будем"
-        " рады видеть тебя снова 🖤",
-        reply_markup=kb([
-            [btn("🎬 Заказать эдит", "menu_order", style="primary")],
-            [btn("🏠 Главное меню", "menu_home")],
-        ]),
-        parse_mode="HTML",
-    )
+            await safe_delete_msg(bot, user_id, msg_id)
+    try:
+        await bot.send_message(
+            user_id,
+            f"✖ <b>Заказ №{order['no']} отменён</b>\nСпасибо, что заглянул. Будем"
+            " рады видеть тебя снова 🖤",
+            reply_markup=kb([
+                [btn("🎬 Заказать эдит", "menu_order", style="primary")],
+                [btn("🏠 Главное меню", "menu_home")],
+            ]),
+            parse_mode="HTML",
+        )
+    except Exception:
+        logging.exception("Не удалось сообщить клиенту об отмене (заказ №%s)", order["no"])
     try:
         await bot.delete_forum_topic(
             chat_id=WORK_GROUP_ID, message_thread_id=order["thread_id"]
@@ -2834,6 +2955,14 @@ async def c_paid(callback: CallbackQuery, bot: Bot):
         await callback.answer("Исполнитель уже получил сообщение — он проверит оплату.")
         return
 
+    await notify_client_paid(bot, order)
+    await callback.answer(
+        "✅ Передал исполнителю — он проверит оплату и вернётся к тебе.",
+        show_alert=True,
+    )
+
+
+async def notify_client_paid(bot: Bot, order):
     await send_panel(
         bot,
         order,
@@ -2850,10 +2979,6 @@ async def c_paid(callback: CallbackQuery, bot: Bot):
             )
         except Exception:
             pass
-    await callback.answer(
-        "✅ Передал исполнителю — он проверит оплату и вернётся к тебе.",
-        show_alert=True,
-    )
 
 
 @router.callback_query(F.data.startswith("c_done_"))
@@ -2949,16 +3074,22 @@ async def d_take(callback: CallbackQuery, bot: Bot):
     order = await dev_guard(callback, int(callback.data.split("_")[2]))
     if not order:
         return
-    if order["status"] != "active":
-        await callback.answer("Заказ уже завершён", show_alert=True)
-        return
-    if order["dev_id"] is not None:
-        await callback.answer(
-            "⚠️ Заказ уже занят другим исполнителем", show_alert=True
-        )
-        return
-
     dev = callback.from_user
+    error, advance = claim_order(order, dev)
+    if error:
+        await callback.answer(error, show_alert=True)
+        return
+    await callback.answer("Заказ взят ✅")
+    await after_take(bot, order, dev, advance)
+
+
+def claim_order(order, dev):
+    """Закрепляет свободный заказ за исполнителем (без await — двое не возьмут один
+    заказ). Возвращает (ошибка или None, перешёл ли заказ на следующий шаг)."""
+    if order["status"] != "active":
+        return "Заказ уже завершён", False
+    if order["dev_id"] is not None:
+        return "⚠️ Заказ уже занят другим исполнителем", False
     order["dev_id"] = dev.id
     order["dev_name"] = dev.full_name
     advance = order["stage"] == 1
@@ -2966,8 +3097,10 @@ async def d_take(callback: CallbackQuery, bot: Bot):
         order["stage"] = 2
     order["updated"] = now_ts()
     save_state()
+    return None, advance
 
-    await callback.answer("Заказ взят ✅")
+
+async def after_take(bot: Bot, order, dev, advance: bool):
     await refresh_topic_card(bot, order)
     take_note = f"🙋 Взял: {mention(dev.id, dev.full_name)}"
     extra = await reissue_requisites(bot, order, dev.id)  # заказ вернули в очередь на шаге оплаты
@@ -4048,7 +4181,43 @@ async def restore_migrated(bot: Bot, migrated: list):
             logging.exception("Не удалось обновить перенесённый заказ №%s", no)
 
 
+async def start_webapp(bot: Bot):
+    """Запускает мини-приложение. Если что-то не так, бот всё равно работает."""
+    try:
+        import webapp
+
+        runner = await webapp.start(sys.modules[__name__], bot, WEBAPP_HOST, WEBAPP_PORT)
+    except Exception:
+        logging.exception("Мини-приложение не запустилось (бот работает без него)")
+        return None
+    logging.info("Мини-приложение слушает порт %s", WEBAPP_PORT)
+    if not WEBAPP_URL:
+        logging.warning("Не задан WEBAPP_URL — кнопка приложения в боте не появится")
+    elif not WEBAPP_URL.startswith("https://"):
+        logging.error("WEBAPP_URL должен начинаться с https://")
+    return runner
+
+
+async def set_app_menu_button(bot: Bot):
+    """Кнопка приложения слева от строки ввода в личке с ботом."""
+    if not WEBAPP_URL:
+        return
+    try:
+        from aiogram.types import MenuButtonWebApp
+
+        await bot.set_chat_menu_button(
+            menu_button=MenuButtonWebApp(text="Приложение", web_app=WebAppInfo(url=WEBAPP_URL))
+        )
+    except Exception:
+        logging.exception("Не удалось поставить кнопку меню — проверь WEBAPP_URL")
+
+
 async def main():
+    global WEBAPP_URL
+    if WEBAPP_URL and not WEBAPP_URL.startswith("https://"):
+        logging.error("WEBAPP_URL без https:// — Telegram такой адрес не примет, кнопки отключены")
+        WEBAPP_URL = ""
+    move_old_state()
     migrated = load_state()
     if save_state(durable=True):
         logging.info("Файл состояния: %s", os.path.abspath(STATE_FILE))
@@ -4130,12 +4299,16 @@ async def main():
             logging.exception(
                 "Не удалось создать тему «%s» — дай боту право «Управление темами»", name
             )
+    web_runner = await start_webapp(bot)
+    await set_app_menu_button(bot)
     print("Бот успешно запущен!")
     cleanup_task = asyncio.create_task(cleanup_loop(bot))
     try:
         await dp.start_polling(bot)
     finally:
         cleanup_task.cancel()
+        if web_runner:
+            await web_runner.cleanup()
 
 
 if __name__ == "__main__":
