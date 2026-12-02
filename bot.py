@@ -1,11 +1,14 @@
 import asyncio
 import csv
+import functools
 import html
 import io
 import json
 import logging
 import os
 import re
+import shutil
+import sys
 import time
 from collections import deque
 from datetime import datetime, timedelta, timezone
@@ -31,6 +34,7 @@ from aiogram.types import (
     Message,
     ReplyKeyboardMarkup,
     ReplyKeyboardRemove,
+    WebAppInfo,
 )
 
 # ===================== НАСТРОЙКИ =====================
@@ -75,6 +79,17 @@ MSG_NOT_TAKEN = "Сначала возьми заказ — нажми «🙋 В
 MSG_OTHER_DEV = "⚠️ Заказ закреплён за другим исполнителем."
 CHANNEL_URL = "https://t.me/CortexEdits_off"  # наш канал с новостями и обновлениями
 PRIVATE_CHANNEL_TEXT = "🔒 Приватный канал — в скором времени будет!"
+
+# --- Мини-приложение ---
+# WEBAPP_URL — публичный адрес приложения, обязательно https:// (например https://app.site.ru).
+# Пока он не задан, бот работает как раньше, а кнопки «Открыть приложение» нет.
+# На Bothost адрес берётся сам из переменной DOMAIN (опция «Использовать домен»).
+WEBAPP_URL = os.getenv("WEBAPP_URL", "").strip().rstrip("/")
+_domain = os.getenv("DOMAIN", "").strip().rstrip("/")
+if not WEBAPP_URL and _domain:
+    WEBAPP_URL = "https://" + _domain.split("://")[-1]
+WEBAPP_HOST = os.getenv("WEBAPP_HOST", "0.0.0.0")
+WEBAPP_PORT = int(os.getenv("PORT") or os.getenv("WEBAPP_PORT") or "3000")
 
 # Требовать хотя бы 1 видео/фото в заявке (False — можно отправить только текст)
 REQUIRE_MEDIA = True
@@ -133,7 +148,9 @@ BLOCKED_EXT = (
     ".jnlp", ".apk", ".xapk", ".lnk", ".url", ".scf", ".inf", ".dll", ".sh", ".bash",
     ".reg", ".hta", ".cpl", ".chm", ".gadget", ".html", ".htm", ".docm", ".xlsm", ".pptm",
     ".iso", ".img", ".dmg", ".pkg", ".app", ".deb", ".rpm", ".run", ".bin", ".command",
-    ".py", ".pyw",
+    ".py", ".pyw", ".svg", ".xhtml", ".mht", ".mhtml", ".ws", ".msc", ".xll", ".xlam", ".dotm",
+    ".xltm", ".potm", ".ppam", ".ppkg", ".vhd", ".vhdx", ".diagcab", ".appref-ms",
+    ".settingcontent-ms", ".library-ms", ".scpt", ".workflow", ".desktop", ".ipa",
 )
 # То же по типу файла — на случай, если расширение подменили
 BLOCKED_MIME = {
@@ -141,16 +158,19 @@ BLOCKED_MIME = {
     "application/vnd.microsoft.portable-executable", "application/x-executable",
     "application/x-sh", "application/x-bat", "application/java-archive",
     "application/vnd.android.package-archive", "application/x-apple-diskimage",
-    "application/x-msi", "text/html",
+    "application/x-msi", "text/html", "application/xhtml+xml", "image/svg+xml",
 }
 # Анти-флуд: (сколько событий, за сколько секунд), затем блок на BLOCK_SECONDS
 MSG_LIMIT = (30, 10)
 CB_LIMIT = (12, 5)
 BLOCK_SECONDS = 60
 ORDER_COOLDOWN = 60  # пауза между созданием заказов одним клиентом (защита от спама темами)
+MAX_CANCELS_PER_DAY = 5  # после стольких отмен за сутки новый заказ — только завтра
 
 # Файл, где хранятся заказы (чтобы они не терялись при перезапуске бота)
-STATE_FILE = os.getenv("STATE_FILE", "bot_state.json")
+# На Bothost при обновлении сохраняется только папка /app/data — кладём заказы туда.
+DATA_DIR = os.getenv("DATA_DIR") or ("/app/data" if os.path.isdir("/app/data") else "")
+STATE_FILE = os.getenv("STATE_FILE") or os.path.join(DATA_DIR, "bot_state.json")
 
 TZ = timezone(timedelta(hours=3))  # время в «Моих заказах» — по Москве
 
@@ -198,9 +218,42 @@ bot_info = {"username": None, "settings_migrated": False, "old_intro": None}
 service_topics = {}  # {"history": thread_id, "notes": thread_id} — служебные темы
 req_pending = {}  # {user_id: текст} — реквизиты прошли проверку и ждут «Сохранить»
 panel_locks = {}  # {order_no: Lock} — чтобы панель заказа не дублировалась
+news_items = []  # новости и акции для мини-приложения (новые — первыми)
+order_locks = {}  # {order_no: Lock} — действия над одним заказом идут по очереди
+submitting = set()  # клиенты, чей заказ прямо сейчас создаётся
 
 router = Router()
 _create_lock = None
+
+
+def order_lock(no):
+    lock = order_locks.get(no)
+    if lock is None:
+        lock = order_locks[no] = asyncio.Lock()
+    return lock
+
+
+async def run_hook(hook):
+    """Ответ на нажатие кнопки. Если Telegram его уже не принимает (кнопка ждала
+    своей очереди слишком долго), само действие всё равно должно завершиться."""
+    if hook:
+        try:
+            await hook()
+        except Exception:
+            logging.warning("Не удалось ответить на нажатие кнопки", exc_info=True)
+
+
+def locked(action):
+    """Действия над одним заказом выполняются строго по очереди — и из чата, и из
+    приложения. Без этого клиент мог бы отменить заказ, пока исполнителю ещё
+    отправляется превью с реквизитами. Проверки внутри действия идут уже под замком."""
+
+    @functools.wraps(action)
+    async def wrapper(bot, order, *args, **kwargs):
+        async with order_lock(order["no"]):
+            return await action(bot, order, *args, **kwargs)
+
+    return wrapper
 
 
 def get_create_lock():
@@ -246,6 +299,7 @@ def save_state(durable: bool = False) -> bool:
         "users": sorted(known_users),
         "devs": list(extra_devs),
         "accepting": bool(bot_flags.get("accepting", True)),
+        "news": news_items,
     }
     tmp_path = STATE_FILE + ".tmp"
     try:
@@ -276,6 +330,20 @@ def requisites_on_disk(uid: int):
         return None
 
 
+def move_old_state():
+    """Первый запуск с папкой данных: переносим туда прежний bot_state.json."""
+    old = "bot_state.json"
+    if os.path.abspath(old) == os.path.abspath(STATE_FILE):
+        return
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(STATE_FILE)), exist_ok=True)
+        if os.path.isfile(old) and not os.path.exists(STATE_FILE):
+            shutil.copy2(old, STATE_FILE)
+            logging.info("Старые заказы перенесены в %s", STATE_FILE)
+    except OSError:
+        logging.exception("Не удалось перенести %s", old)
+
+
 def load_state():
     """Загружает заказы. Возвращает номера заказов, перенесённых из старого формата."""
     migrated = []
@@ -298,6 +366,7 @@ def load_state():
     banned.update(int(x) for x in data.get("banned") or [])
     known_users.update(int(x) for x in data.get("users") or [])
     bot_flags["accepting"] = bool(data.get("accepting", True))
+    news_items[:] = data.get("news") or []
     for d in data.get("devs") or []:
         d = int(d)
         if d not in extra_devs:
@@ -595,7 +664,10 @@ async def send_batch(
 
     for m in others:
         try:
-            await tg_call(m.copy_to, chat_id=chat_id, **extra)
+            if captions_title and getattr(m, "text", None):  # текст клиента — с подписью
+                await send_client_text(bot, chat_id, thread_id, m)
+            else:
+                await tg_call(m.copy_to, chat_id=chat_id, **extra)
         except Exception:
             failed += 1
             logging.exception("Не удалось скопировать сообщение %s", m.message_id)
@@ -612,6 +684,28 @@ async def send_batch(
             logging.exception("Не удалось отправить предупреждение об ошибке")
 
 
+async def send_client_text(bot: Bot, chat_id: int, thread_id, message):
+    """Текст клиента показываем команде с подписью «Клиент». Копия без подписи выглядела
+    бы как уведомление самого бота — клиент мог бы написать «Оплата получена»."""
+    extra = {"message_thread_id": thread_id} if thread_id else {}
+    text = message.text or ""
+    hidden = [
+        e.url for e in (getattr(message, "entities", None) or [])
+        if getattr(e, "type", None) == "text_link" and getattr(e, "url", None)
+    ]
+    if hidden:
+        text += "\n\nСсылки в тексте:\n" + "\n".join(dict.fromkeys(hidden))
+    if len(text.encode("utf-16-le")) // 2 <= 4000:
+        await tg_call(
+            bot.send_message, chat_id=chat_id,
+            text=f"💬 <b>Клиент:</b>\n<blockquote>{esc(text)}</blockquote>",
+            parse_mode="HTML", **extra,
+        )
+        return
+    await tg_call(bot.send_message, chat_id=chat_id, text="💬 <b>Клиент</b> ⬇️", parse_mode="HTML", **extra)
+    await tg_call(message.copy_to, chat_id=chat_id, **extra)
+
+
 _INVISIBLE_RE = re.compile("[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]")
 
 
@@ -619,13 +713,15 @@ def is_blocked_file(m) -> bool:
     """Опасные файлы (exe, bat, apk и т.п.) от клиентов не принимаем. Проверяем
     расширение (без учёта регистра, хвостовых точек/пробелов и невидимых символов,
     которыми маскируют имя) и тип файла."""
-    d = m.document
-    if not d:
-        return False
-    name = _INVISIBLE_RE.sub("", d.file_name or "").strip().rstrip(" .").lower()
-    if name.endswith(BLOCKED_EXT):
-        return True
-    return (d.mime_type or "").lower() in BLOCKED_MIME
+    for kind in ("document", "audio", "video", "animation"):
+        d = getattr(m, kind, None)
+        if not d:
+            continue
+        name = getattr(d, "file_name", None) or ""
+        name = _INVISIBLE_RE.sub("", name).strip().rstrip(" .").lower()
+        if name.endswith(BLOCKED_EXT) or (getattr(d, "mime_type", None) or "").lower() in BLOCKED_MIME:
+            return True
+    return False
 
 
 def valid_price(price: str) -> bool:
@@ -696,6 +792,10 @@ def main_menu_kb(user_id: int):
         [btn("⭐ Отзывы и работы", url=REVIEWS_URL)],
         [btn("🔒 Приватный канал", "menu_private")],
     ]
+    if WEBAPP_URL:
+        rows.insert(0, [InlineKeyboardButton(
+            text="📱 Открыть приложение", web_app=WebAppInfo(url=WEBAPP_URL)
+        )])
     if is_dev_id(user_id):
         rows.append([btn("⚙️ Настройки", "menu_settings")])
     return kb(rows)
@@ -1267,27 +1367,53 @@ async def show_admin_active(bot: Bot, uid: int):
 def csv_safe(value) -> str:
     """Защита от формул в Excel: значения, начинающиеся с = + - @, экранируем."""
     text = "" if value is None else str(value)
-    return "'" + text if text[:1] in ("=", "+", "-", "@", "\t", "\r") else text
+    risky = ("=", "+", "-", "@", "\t", "\r", "\n", "＝", "＋", "－", "＠")
+    return "'" + text if text.startswith(risky) else text
+
+
+STATUS_NAMES = {"active": "Активен", "done": "Выдан", "cancelled": "Отменён"}
+
+
+def orders_csv_bytes() -> bytes:
+    """Таблица заказов для Excel: разделитель «;» и UTF-8 с меткой — открывается
+    по столбцам и без «кракозябр»."""
+    buf = io.StringIO()
+    # все ячейки в кавычках: даже Excel с другим разделителем не разрежет текст клиента
+    writer = csv.writer(buf, delimiter=";", quoting=csv.QUOTE_ALL)
+    writer.writerow([
+        "№", "Создан", "Обновлён", "Статус", "Шаг", "Тариф, ₽", "ID клиента", "Юзернейм",
+        "Имя клиента", "ID исполнителя", "Исполнитель", "Тип эдита", "Формат", "Длина",
+        "Пожелания", "Ссылка", "Оценка", "Отзыв",
+    ])
+
+    def date(ts):
+        try:
+            return datetime.fromtimestamp(ts, TZ).strftime("%d.%m.%Y %H:%M")
+        except Exception:
+            return ""
+
+    for o in sorted(orders.values(), key=lambda x: x["no"]):
+        app = o.get("app") or {}
+        review = o.get("review") or {}
+        kind = ""
+        if app:
+            kind = app.get("topic") if app.get("edit_type") == "other" else "Про технику"
+        writer.writerow([
+            o["no"], date(o.get("created")), date(o.get("updated")),
+            STATUS_NAMES.get(o["status"], o["status"]), SHORT_STEPS.get(o["stage"], o["stage"]),
+            csv_safe(o.get("price")), o["user_id"], csv_safe(o.get("client_username")),
+            csv_safe(o.get("client_name")), o.get("dev_id") or "", csv_safe(o.get("dev_name")),
+            csv_safe(kind), app.get("format", ""), app.get("length", ""),
+            csv_safe(app.get("wishes")), csv_safe(app.get("ref_link")),
+            review.get("stars", ""), csv_safe(review.get("comment")),
+        ])
+    return buf.getvalue().encode("utf-8-sig")
 
 
 async def send_orders_csv(bot: Bot, uid: int):
-    buf = io.StringIO()
-    writer = csv.writer(buf)
-    writer.writerow(
-        ["№", "создан", "обновлён", "статус", "шаг", "цена", "id клиента",
-         "юзернейм", "имя клиента", "id исполнителя", "исполнитель"]
-    )
-    for o in sorted(orders.values(), key=lambda x: x["no"]):
-        writer.writerow([
-            o["no"], fmt_ts(o.get("created")), fmt_ts(o.get("updated")), o["status"],
-            o["stage"], csv_safe(o.get("price")), o["user_id"],
-            csv_safe(o.get("client_username")), csv_safe(o.get("client_name")),
-            o.get("dev_id") or "", csv_safe(o.get("dev_name")),
-        ])
-    data = buf.getvalue().encode("utf-8-sig")
     await bot.send_document(
         uid,
-        BufferedInputFile(data, filename="orders.csv"),
+        BufferedInputFile(orders_csv_bytes(), filename="orders.csv"),
         caption=f"📥 Заказов: {len(orders)}",
     )
 
@@ -1931,6 +2057,48 @@ async def cb_start_upload(callback: CallbackQuery, bot: Bot):
     await leave_screen(callback)
 
 
+def app_lines(app) -> list:
+    """Что клиент выбрал в мини-приложении — обычным текстом, по строке на пункт."""
+    if not app:
+        return []
+    if app.get("edit_type") == "other":
+        kind = f"Другой эдит: {app.get('topic') or '—'}"
+    else:
+        kind = "Эдит про технику"
+    lines = [f"🎯 {kind}", f"📐 {app.get('format')} · {app.get('length')}"]
+    if app.get("wishes"):
+        lines.append(f"📝 {app['wishes']}")
+    if app.get("ref_link"):
+        lines.append(f"🔗 {app['ref_link']}")
+    return lines
+
+
+async def start_app_draft(bot: Bot, user_id: int, price: str, app: dict):
+    """Клиент оформил заявку в мини-приложении: ждём от него исходники в чате."""
+    previous = drafts.get(user_id)
+    brief = "\n".join(esc(line) for line in app_lines(app))
+    # сначала пишем клиенту: если не получилось, заявку не заводим
+    await bot.send_message(
+        user_id,
+        f"📱 <b>Заявка из приложения</b> · {esc(price)} ₽\n\n"
+        f"<blockquote>{brief}</blockquote>\n"
+        "📥 <b>Теперь скинь исходники сюда</b> — видео, фото, музыку.\n"
+        "Когда закончишь — нажми «Готово».\n\n"
+        "💡 <i>Видео лучше файлом — без потери качества</i>",
+        reply_markup=upload_reply_kb(),
+        parse_mode="HTML",
+        disable_web_page_preview=True,
+    )
+    settings_wait.pop(user_id, None)  # иначе файлы попали бы в ввод настроек
+    drafts[user_id] = {
+        "price": price,
+        "messages": previous["messages"] if previous else [],
+        "summary_id": previous["summary_id"] if previous else None,
+        "ts": time.time(),
+        "app": app,
+    }
+
+
 def analyze_draft(messages):
     media = texts = 0
     wishes = []
@@ -2006,8 +2174,19 @@ async def draft_done(message: Message, bot: Bot):
     text = (
         "🔎 <b>Проверь заявку</b>\n\n"
         f"🎞 Файлов: <b>{media_count}</b>  ·  💰 Тариф: <b>{esc(str(draft['price']))} ₽</b>\n\n"
-        f"📝 <b>Пожелания</b>\n{format_wishes(wishes)}\n\n"
-        "<i>Чего-то не хватает? Пришли ещё и снова нажми «Готово».</i>"
+        + (
+            "<blockquote>"
+            + "\n".join(esc(line) for line in app_lines(draft["app"]))
+            + "</blockquote>\n\n"
+            if draft.get("app")
+            else ""
+        )
+        + (
+            ""
+            if draft.get("app") and not wishes
+            else f"📝 <b>Пожелания</b>\n{format_wishes(wishes)}\n\n"
+        )
+        + "<i>Чего-то не хватает? Пришли ещё и снова нажми «Готово».</i>"
     )
     sent = await message.answer(
         text,
@@ -2020,7 +2199,11 @@ async def draft_done(message: Message, bot: Bot):
 # Кнопка «Отменить» (из клавиатуры под строкой ввода)
 @router.message(F.chat.type == "private", F.text == BTN_CANCEL)
 async def draft_cancel(message: Message, bot: Bot):
-    user_id = message.from_user.id
+    await cancel_draft(bot, message.from_user.id)
+
+
+async def cancel_draft(bot: Bot, user_id: int):
+    """Отмена заявки (кнопкой в боте или в приложении)."""
     draft = drafts.pop(user_id, None)
     if draft and draft.get("summary_id"):
         try:
@@ -2065,63 +2248,97 @@ async def draft_collect(message: Message):
     draft["messages"].append(message)
 
 
+def cancels_today(user_id: int) -> int:
+    since = now_ts() - 86400
+    return sum(
+        1 for o in orders.values()
+        if o["user_id"] == user_id and o.get("cancelled_by") == "client" and o.get("updated", 0) > since
+    )
+
+
+def take_draft(user_id: int):
+    """Проверяет заявку и забирает её на отправку. Возвращает (заявка, None) или
+    (None, ошибка). Без await — двойное нажатие не создаст два заказа."""
+    if user_id in user_active:
+        return None, "У тебя уже есть активный заказ"
+    if user_id in submitting:
+        return None, "Заказ уже отправляется"
+    if not accepting_orders() and not is_dev_id(user_id):
+        return None, "Приём заказов временно закрыт"
+    draft = drafts.get(user_id)
+    if not draft:
+        return None, "Заявка уже отправлена или устарела"
+    if not draft["messages"]:
+        return None, "Сначала скинь исходники в чат с ботом"
+    if REQUIRE_MEDIA and analyze_draft(draft["messages"])[0] == 0:
+        return None, "Добавь в чат хотя бы одно видео или фото"
+    if not is_dev_id(user_id) and cancels_today(user_id) >= MAX_CANCELS_PER_DAY:
+        return None, "Слишком много отменённых заказов за сутки — попробуй завтра"
+    wait = ORDER_COOLDOWN - (time.monotonic() - last_order_ts.get(user_id, -1e9))
+    if wait > 0:
+        return None, f"Подожди {int(wait) + 1} сек. и нажми ещё раз"
+    drafts.pop(user_id)
+    last_order_ts[user_id] = time.monotonic()
+    submitting.add(user_id)
+    return draft, None
+
+
+async def deliver_draft(bot: Bot, user, draft):
+    """Создаёт заказ из забранной заявки и отправляет материалы команде.
+    Возвращает заказ или None (тогда заявка возвращается клиенту)."""
+    user_id = user.id
+    try:
+        await remove_reply_kb(bot, user_id)
+        try:
+            order = await create_order(bot, user, draft["price"], draft.get("app"))
+        except Exception:
+            logging.exception("Ошибка создания заказа для %s", user_id)
+            last_order_ts.pop(user_id, None)
+            drafts.setdefault(user_id, draft)
+            try:
+                await bot.send_message(
+                    user_id,
+                    "⚠️ Не получилось отправить заказ. Ничего не потеряно — нажми"
+                    f" «{BTN_DONE}» ещё раз чуть позже.",
+                    reply_markup=upload_reply_kb(),
+                )
+            except Exception:
+                logging.exception("Не удалось написать клиенту %s", user_id)
+            return None
+    finally:
+        submitting.discard(user_id)
+
+    async with order_lock(order["no"]):  # пока материалы не ушли, заказ не трогают
+        await send_batch(
+            bot,
+            WORK_GROUP_ID,
+            draft["messages"],
+            thread_id=order["thread_id"],
+            captions_title="💬 Комментарий клиента:",
+        )
+        await send_panel(bot, order, note="📥 <b>Новый заказ</b>")
+        await log_history(bot, order, "создан")
+        await safe_push_client_status(bot, order)
+    return order
+
+
 # Подтверждение: создаём заказ и отправляем материалы
 @router.callback_query(F.data == "draft_send")
 async def cb_draft_send(callback: CallbackQuery, bot: Bot):
-    user_id = callback.from_user.id
-    if user_id in user_active:
-        await callback.answer("У тебя уже есть активный заказ", show_alert=True)
+    draft, error = take_draft(callback.from_user.id)
+    if error:
+        await callback.answer(error, show_alert=True)
         return
-    if not accepting_orders() and not is_dev_id(user_id):
-        await callback.answer("Приём заказов временно закрыт", show_alert=True)
-        return
-    wait = ORDER_COOLDOWN - (time.monotonic() - last_order_ts.get(user_id, -1e9))
-    if wait > 0:
-        await callback.answer(
-            f"Подожди {int(wait) + 1} сек. и нажми ещё раз", show_alert=True
-        )
-        return
-    draft = drafts.pop(user_id, None)
-    if not draft:
-        await callback.answer("Заявка уже отправлена или устарела", show_alert=True)
-        return
-    last_order_ts[user_id] = time.monotonic()
     await callback.answer("Отправляю…")
-
     try:
         await callback.message.edit_text("⏳ Отправляю заказ команде…", reply_markup=None)
     except Exception:
         pass
-    await remove_reply_kb(bot, user_id)
-
-    try:
-        order = await create_order(bot, callback.from_user, draft["price"])
-    except Exception:
-        logging.exception("Ошибка создания заказа для %s", user_id)
-        last_order_ts.pop(user_id, None)
-        drafts[user_id] = draft
-        await bot.send_message(
-            user_id,
-            "⚠️ Не получилось отправить заказ. Ничего не потеряно — нажми"
-            f" «{BTN_DONE}» ещё раз чуть позже.",
-            reply_markup=upload_reply_kb(),
-        )
-        return
-
-    await send_batch(
-        bot,
-        WORK_GROUP_ID,
-        draft["messages"],
-        thread_id=order["thread_id"],
-        captions_title="💬 Комментарий клиента:",
-    )
-    await send_panel(bot, order, note="📥 <b>Новый заказ</b>")
-    await log_history(bot, order, "создан")
-    await safe_push_client_status(bot, order)
-    try:
-        await callback.message.delete()
-    except Exception:
-        pass
+    if await deliver_draft(bot, callback.from_user, draft):
+        try:
+            await callback.message.delete()
+        except Exception:
+            pass
 
 
 # ===================== ЗАКАЗЫ: СОЗДАНИЕ И КАРТОЧКИ =====================
@@ -2166,6 +2383,9 @@ def build_topic_text(order) -> str:
         lines.append(f"👨‍💻 {mention(order['dev_id'], name)}")
     else:
         lines.append("🟢 Свободен")
+    if order.get("app"):
+        brief = "\n".join(esc(line) for line in app_lines(order["app"]))
+        lines.append(f"<blockquote>{brief}</blockquote>")
     return "\n".join(lines)
 
 
@@ -2455,7 +2675,7 @@ async def refresh_panel(bot: Bot, order, note: str = ""):
         session["prompt_id"] = mid
 
 
-async def create_order(bot: Bot, user, price) -> dict:
+async def create_order(bot: Bot, user, price, app=None) -> dict:
     """Создаёт заказ: тема в группе + карточка с кнопкой «Взять заказ»."""
     async with get_create_lock():
         no = counters["order"] + 1
@@ -2481,6 +2701,8 @@ async def create_order(bot: Bot, user, price) -> dict:
             "topic_msg_id": None,
             "status_msg_id": None,
         }
+        if app:
+            order["app"] = app
         try:
             await refresh_topic_card(bot, order)
         except Exception:
@@ -2581,6 +2803,13 @@ def touch_order(order):
         save_state()
 
 
+def mark_message(order, who: str):
+    """Кто писал по заказу последним — в приложении видно, что клиент ждёт ответа."""
+    if order.get("last_from") != who:
+        order["last_from"] = who
+        save_state()
+
+
 def finish_order(order, status: str):
     """Закрывает заказ (done / cancelled): убирает его из активных."""
     order["status"] = status
@@ -2609,6 +2838,7 @@ async def flush_client_followup(bot: Bot, user_id: int, messages: list):
         captions_title="💬 Комментарий клиента:",
     )
     touch_order(order)
+    mark_message(order, "client")
     sent = await bot.send_message(user_id, "✅ Файлы переданы команде.")
 
     async def _later():
@@ -2653,22 +2883,27 @@ async def client_message(message: Message, bot: Bot):
             )
         return
 
+    if is_blocked_file(message):
+        await message.reply("⛔ Такие файлы бот не принимает (безопасность).")
+        return
+
     # Обычный текст пересылаем сразу, файлы собираем в альбомы
     if not is_file_message(message) and not batcher.busy(user_id):
         try:
-            await tg_call(
-                message.copy_to,
-                chat_id=WORK_GROUP_ID,
-                message_thread_id=order["thread_id"],
-            )
+            if message.text:
+                await send_client_text(bot, WORK_GROUP_ID, order["thread_id"], message)
+            else:
+                await tg_call(
+                    message.copy_to,
+                    chat_id=WORK_GROUP_ID,
+                    message_thread_id=order["thread_id"],
+                )
             touch_order(order)
+            mark_message(order, "client")
         except Exception:
             logging.exception("Не удалось переслать сообщение клиента %s", user_id)
         return
 
-    if is_blocked_file(message):
-        await message.reply("⛔ Такие файлы бот не принимает (безопасность).")
-        return
     if len(batcher.buffers.get(user_id, [])) >= MAX_FOLLOWUP_ITEMS:
         return
     batcher.add(user_id, message, FOLLOWUP_DELAY, bot)
@@ -2694,11 +2929,9 @@ async def c_cancel_ask(callback: CallbackQuery):
     if not order:
         await callback.answer("Этот заказ уже закрыт", show_alert=True)
         return
-    if order["stage"] >= 4:
-        await callback.answer(
-            "После оплаты заказ отменить нельзя — напиши исполнителю в этом чате.",
-            show_alert=True,
-        )
+    error = client_cancel_error(order)
+    if error:
+        await callback.answer(error, show_alert=True)
         return
     try:
         await callback.message.edit_reply_markup(
@@ -2733,34 +2966,60 @@ async def c_cancel_yes(callback: CallbackQuery, bot: Bot):
     if not order:
         await callback.answer("Этот заказ уже закрыт", show_alert=True)
         return
-    if order["stage"] >= 4:
-        await callback.answer("После оплаты заказ отменить нельзя.", show_alert=True)
-        return
+    error = await act_client_cancel(
+        bot, order, callback.message.message_id,
+        on_ok=lambda: callback.answer("Заказ отменён"),
+    )
+    if error:
+        await callback.answer(error, show_alert=True)
 
+
+def client_cancel_error(order):
+    if order["status"] != "active":
+        return "Этот заказ уже закрыт"
+    if order["stage"] >= 4:
+        return "После оплаты заказ отменить нельзя — напиши исполнителю в этом чате."
+    if order.get("paid_claim"):
+        return (
+            "Ты уже отметил(а) оплату. Напиши исполнителю в этом чате — он проверит"
+            " перевод и поможет с отменой."
+        )
+    return None
+
+
+@locked
+async def act_client_cancel(bot: Bot, order, screen_msg_id=None, on_ok=None):
+    error = client_cancel_error(order)
+    if error:
+        return error
+    order["cancelled_by"] = "client"
     finish_order(order, "cancelled")
-    await callback.answer("Заказ отменён")
+    await run_hook(on_ok)
+    await after_client_cancel(bot, order, screen_msg_id)
+    return None
+
+
+async def after_client_cancel(bot: Bot, order, screen_msg_id=None):
+    """Всё, что происходит после отмены клиентом (кнопкой в боте или в приложении)."""
+    user_id = order["user_id"]
     await log_history(bot, order, "отменён клиентом")
 
-    for msg_id in {
-        order.get("status_msg_id"),
-        order.get("pay_msg_id"),
-        callback.message.message_id,
-    }:
+    for msg_id in {order.get("status_msg_id"), order.get("pay_msg_id"), screen_msg_id}:
         if msg_id:
-            try:
-                await bot.delete_message(callback.from_user.id, msg_id)
-            except Exception:
-                pass
-    await bot.send_message(
-        callback.from_user.id,
-        f"✖ <b>Заказ №{order['no']} отменён</b>\nСпасибо, что заглянул. Будем"
-        " рады видеть тебя снова 🖤",
-        reply_markup=kb([
-            [btn("🎬 Заказать эдит", "menu_order", style="primary")],
-            [btn("🏠 Главное меню", "menu_home")],
-        ]),
-        parse_mode="HTML",
-    )
+            await safe_delete_msg(bot, user_id, msg_id)
+    try:
+        await bot.send_message(
+            user_id,
+            f"✖ <b>Заказ №{order['no']} отменён</b>\nСпасибо, что заглянул. Будем"
+            " рады видеть тебя снова 🖤",
+            reply_markup=kb([
+                [btn("🎬 Заказать эдит", "menu_order", style="primary")],
+                [btn("🏠 Главное меню", "menu_home")],
+            ]),
+            parse_mode="HTML",
+        )
+    except Exception:
+        logging.exception("Не удалось сообщить клиенту об отмене (заказ №%s)", order["no"])
     try:
         await bot.delete_forum_topic(
             chat_id=WORK_GROUP_ID, message_thread_id=order["thread_id"]
@@ -2791,20 +3050,25 @@ async def c_request_requisites(callback: CallbackQuery, bot: Bot):
     if not order or order["stage"] != 3:
         await callback.answer("Сейчас оплата не требуется", show_alert=True)
         return
+    text, alert = await act_client_requisites(bot, order)
+    await callback.answer(text, show_alert=alert)
+
+
+@locked
+async def act_client_requisites(bot: Bot, order):
+    """Клиент просит реквизиты. Возвращает (что ему ответить, показать ли окном)."""
+    if order["status"] != "active" or order["stage"] != 3:
+        return "Сейчас оплата не требуется", True
     if order.get("pay_msg_id"):
-        await callback.answer("Реквизиты уже отправлены — они ниже ⬇️", show_alert=True)
-        return
+        return "Реквизиты уже отправлены — они в чате с ботом ⬇️", True
     if not ping_allowed("req", order["no"]):
-        await callback.answer("Исполнитель уже получил запрос — реквизиты скоро придут.")
-        return
+        return "Исполнитель уже получил запрос — реквизиты скоро придут.", False
     saved = dev_requisites.get(order["dev_id"]) if order["dev_id"] else None
     if saved and not requisites_problem(order["dev_id"]):
-        await callback.answer("Отправляю реквизиты…")
-        ok = await send_requisites(bot, order, saved)
-        if ok:
+        if await send_requisites(bot, order, saved):
             await refresh_topic_card(bot, order)
             await send_panel(bot, order, note="💳 Клиент запросил реквизиты — отправлены")
-            return
+            return "Реквизиты отправлены ⬇️", False
     await send_panel(
         bot,
         order,
@@ -2818,10 +3082,7 @@ async def c_request_requisites(callback: CallbackQuery, bot: Bot):
             markup=requisites_link_kb(),
             ttl=60,
         )
-    await callback.answer(
-        "✅ Попросил исполнителя прислать реквизиты — они придут сюда.",
-        show_alert=True,
-    )
+    return "✅ Попросил исполнителя прислать реквизиты — они придут сюда.", True
 
 
 @router.callback_query(F.data.startswith("c_paid_"))
@@ -2830,10 +3091,24 @@ async def c_paid(callback: CallbackQuery, bot: Bot):
     if not order or order["stage"] != 3:
         await callback.answer("Сейчас оплата не требуется", show_alert=True)
         return
-    if not ping_allowed("paid", order["no"]):
-        await callback.answer("Исполнитель уже получил сообщение — он проверит оплату.")
-        return
+    ok, text = await act_client_paid(bot, order)
+    await callback.answer(text, show_alert=True)
 
+
+@locked
+async def act_client_paid(bot: Bot, order):
+    """Клиент нажал «Я оплатил(а)». Деньги подтверждает только исполнитель."""
+    if order["status"] != "active" or order["stage"] != 3 or not order.get("pay_msg_id"):
+        return False, "Сейчас оплата не требуется"
+    if not ping_allowed("paid", order["no"]):
+        return True, "Исполнитель уже получил сообщение — он проверит оплату."
+    await notify_client_paid(bot, order)
+    return True, "✅ Передал исполнителю — он проверит оплату и вернётся к тебе."
+
+
+async def notify_client_paid(bot: Bot, order):
+    order["paid_claim"] = now_ts()
+    save_state()
     await send_panel(
         bot,
         order,
@@ -2850,10 +3125,6 @@ async def c_paid(callback: CallbackQuery, bot: Bot):
             )
         except Exception:
             pass
-    await callback.answer(
-        "✅ Передал исполнителю — он проверит оплату и вернётся к тебе.",
-        show_alert=True,
-    )
 
 
 @router.callback_query(F.data.startswith("c_done_"))
@@ -2896,15 +3167,30 @@ async def c_done_yes(callback: CallbackQuery, bot: Bot):
     if not order or order["stage"] != 5:
         await callback.answer("Заказ уже закрыт", show_alert=True)
         return
-    await callback.answer("Заказ завершён ✅")
-    if callback.message.message_id != order.get("status_msg_id"):
-        await safe_delete(callback.message)  # окно «Мои заказы» не нужно
+    async def confirmed():
+        await callback.answer("Заказ завершён ✅")
+        if callback.message.message_id != order.get("status_msg_id"):
+            await safe_delete(callback.message)  # окно «Мои заказы» не нужно
+
+    error = await act_client_done(bot, order, on_ok=confirmed)
+    if error:
+        await callback.answer(error, show_alert=True)
+
+
+@locked
+async def act_client_done(bot: Bot, order, on_ok=None):
+    if order["status"] != "active" or order["stage"] != 5:
+        return "Заказ уже закрыт" if order["status"] != "active" else "Заказ ещё не готов"
+    await run_hook(on_ok)
     await complete_order(bot, order, "клиентом")
+    return None
 
 
-@router.callback_query(F.data.startswith("c_wait_"))
-async def c_wait(callback: CallbackQuery):
-    await callback.answer("Исполнитель уже проверяет оплату — скоро напишет 🖤", show_alert=True)
+@locked
+async def act_auto_done(bot: Bot, order):
+    expired = now_ts() - order.get("updated", 0) > DELIVERED_AUTO_DONE
+    if order["status"] == "active" and order["stage"] == 5 and expired:
+        await complete_order(bot, order, "автоматически, 3 дня без сообщений")
 
 
 # ===================== РАЗРАБОТЧИКИ: КНОПКИ ЗАКАЗА =====================
@@ -2949,16 +3235,33 @@ async def d_take(callback: CallbackQuery, bot: Bot):
     order = await dev_guard(callback, int(callback.data.split("_")[2]))
     if not order:
         return
-    if order["status"] != "active":
-        await callback.answer("Заказ уже завершён", show_alert=True)
-        return
-    if order["dev_id"] is not None:
-        await callback.answer(
-            "⚠️ Заказ уже занят другим исполнителем", show_alert=True
-        )
-        return
+    error = await act_take(
+        bot, order, callback.from_user, on_ok=lambda: callback.answer("Заказ взят ✅")
+    )
+    if error:
+        await callback.answer(error, show_alert=True)
 
-    dev = callback.from_user
+
+@locked
+async def act_take(bot: Bot, order, dev, on_ok=None):
+    if not is_dev_id(dev.id):
+        return f"⛔ Твоего ID ({dev.id}) нет в списке исполнителей"
+    dev_names[dev.id] = dev.full_name
+    error, advance = claim_order(order, dev)
+    if error:
+        return error
+    await run_hook(on_ok)
+    await after_take(bot, order, dev, advance)
+    return None
+
+
+def claim_order(order, dev):
+    """Закрепляет свободный заказ за исполнителем (без await — двое не возьмут один
+    заказ). Возвращает (ошибка или None, перешёл ли заказ на следующий шаг)."""
+    if order["status"] != "active":
+        return "Заказ уже завершён", False
+    if order["dev_id"] is not None:
+        return "⚠️ Заказ уже занят другим исполнителем", False
     order["dev_id"] = dev.id
     order["dev_name"] = dev.full_name
     advance = order["stage"] == 1
@@ -2966,8 +3269,10 @@ async def d_take(callback: CallbackQuery, bot: Bot):
         order["stage"] = 2
     order["updated"] = now_ts()
     save_state()
+    return None, advance
 
-    await callback.answer("Заказ взят ✅")
+
+async def after_take(bot: Bot, order, dev, advance: bool):
     await refresh_topic_card(bot, order)
     take_note = f"🙋 Взял: {mention(dev.id, dev.full_name)}"
     extra = await reissue_requisites(bot, order, dev.id)  # заказ вернули в очередь на шаге оплаты
@@ -3167,6 +3472,7 @@ async def tell_dev(bot: Bot, order, err: str):
     )
 
 
+@locked
 async def act_start_upload(bot: Bot, order, dev_id: int, kind: str):
     err = assignee_error(order, dev_id)
     if err:
@@ -3184,17 +3490,24 @@ async def act_start_upload(bot: Bot, order, dev_id: int, kind: str):
     return None
 
 
+@locked
 async def act_cancel_upload(bot: Bot, order, dev_id: int):
+    if not is_dev_id(dev_id):
+        return f"⛔ Твоего ID ({dev_id}) нет в списке исполнителей"
+    if order["status"] != "active":
+        return "Заказ уже завершён"
     thread_id = order["thread_id"]
     session = dev_sessions.get(thread_id)
-    if session and session["dev_id"] != dev_id and not is_owner(dev_id):
-        return "Это не твоя загрузка"
+    holder = session["dev_id"] if session else order["dev_id"]
+    if holder != dev_id and not is_owner(dev_id):
+        return "Это не твоя загрузка" if session else MSG_OTHER_DEV
     dev_sessions.pop(thread_id, None)
     session_batcher.drop(thread_id)
     await send_panel(bot, order, note="↩️ Загрузка отменена")
     return None
 
 
+@locked
 async def act_send_upload(bot: Bot, order, dev_id: int):
     err = assignee_error(order, dev_id)
     if err:
@@ -3244,6 +3557,7 @@ async def act_send_upload(bot: Bot, order, dev_id: int):
         return "⚠️ Не получилось отправить клиенту — файлы сохранены, нажми «Отправить» ещё раз"
 
     order["updated"] = now_ts()
+    order["last_from"] = "dev"
     if kind == "final":
         note = "📦 <b>Файл отправлен клиенту</b> · чат открыт"
     else:
@@ -3311,6 +3625,7 @@ async def safe_delete_msg(bot: Bot, chat_id: int, message_id: int):
         pass
 
 
+@locked
 async def act_done(bot: Bot, order, dev_id: int):
     err = assignee_error(order, dev_id)
     if err:
@@ -3321,6 +3636,7 @@ async def act_done(bot: Bot, order, dev_id: int):
     return None
 
 
+@locked
 async def act_check_requisites(bot: Bot, order, dev_id: int):
     """Показывает исполнителю, что именно увидел клиент (сообщение само исчезнет)."""
     err = assignee_error(order, dev_id)
@@ -3371,16 +3687,93 @@ async def d_reqsend(callback: CallbackQuery, bot: Bot):
     if order["stage"] != 3:
         await callback.answer("Реквизиты отправляются на шаге оплаты", show_alert=True)
         return
-    problem = requisites_problem(dev_id)
-    if problem:
+    if requisites_problem(dev_id):
         await callback.answer("Сначала сохрани реквизиты в ⚙️ Настройки", show_alert=True)
         return
     await callback.answer("Отправляю…")
-    ok = await send_requisites(bot, order, dev_requisites[dev_id])
     await safe_delete(callback.message)
+    err = await act_send_requisites(bot, order, dev_id)
+    if err:
+        await tell_dev(bot, order, err)
+
+
+@locked
+async def act_send_requisites(bot: Bot, order, dev_id: int):
+    err = assignee_error(order, dev_id)
+    if err:
+        return err
+    if order["stage"] != 3:
+        return "Реквизиты отправляются на шаге оплаты"
+    problem = requisites_problem(dev_id)
+    if problem:
+        return problem
+    ok = await send_requisites(bot, order, dev_requisites[dev_id])
     await send_panel(bot, order, note="✅ Реквизиты отправлены" if ok else "⚠️ Реквизиты не ушли")
+    return None if ok else "⚠️ Реквизиты не ушли — возможно, клиент заблокировал бота"
 
 
+@locked
+async def act_pay_reject(bot: Bot, order, dev_id: int):
+    """Клиент отметил оплату, а денег нет."""
+    err = assignee_error(order, dev_id)
+    if err:
+        return err
+    if order["stage"] != 3 or not order.get("paid_claim"):
+        return "Клиент не сообщал об оплате"
+    order.pop("paid_claim", None)
+    order["updated"] = now_ts()
+    last_paid_ping.pop(("paid", order["no"]), None)
+    save_state()
+    if order.get("pay_msg_id"):
+        try:
+            await bot.edit_message_reply_markup(
+                chat_id=order["user_id"],
+                message_id=order["pay_msg_id"],
+                reply_markup=kb([[btn("💳 Я оплатил(а)", f"c_paid_{order['no']}", style="success")]]),
+            )
+        except Exception:
+            pass
+    try:
+        await bot.send_message(
+            order["user_id"],
+            f"⏳ Оплата по заказу №{order['no']} пока не найдена.\nПроверь перевод и"
+            " напиши исполнителю прямо сюда.",
+        )
+    except Exception:
+        logging.exception("Не удалось написать клиенту (заказ №%s)", order["no"])
+    await send_panel(bot, order, note="⚠️ Отмечено: оплата не пришла")
+    await log_history(bot, order, "оплата не найдена")
+    return None
+
+
+@locked
+async def act_message(bot: Bot, order, dev, text: str):
+    """Сообщение клиенту из приложения. Копия остаётся в теме заказа."""
+    err = assignee_error(order, dev.id)
+    if err:
+        return err
+    try:
+        await tg_call(bot.send_message, chat_id=order["user_id"], text=text)
+    except Exception:
+        logging.exception("Не удалось отправить сообщение клиенту (заказ №%s)", order["no"])
+        return "⚠️ Не удалось доставить сообщение клиенту."
+    order["updated"] = now_ts()
+    order["last_from"] = "dev"
+    save_state()
+    try:
+        await tg_call(
+            bot.send_message,
+            chat_id=WORK_GROUP_ID,
+            message_thread_id=order["thread_id"],
+            text=f"📱 <b>Из приложения клиенту</b> · {esc(dev.full_name)}\n<blockquote>{esc(text)}</blockquote>",
+            parse_mode="HTML",
+        )
+    except Exception:
+        logging.exception("Не удалось записать сообщение в тему (заказ №%s)", order["no"])
+    return None
+
+
+@locked
 async def act_paid(bot: Bot, order, dev_id: int):
     err = assignee_error(order, dev_id)
     if err:
@@ -3388,6 +3781,7 @@ async def act_paid(bot: Bot, order, dev_id: int):
     if order["stage"] != 3:
         return "Сначала отправь клиенту превью"
     order["stage"] = 4
+    order.pop("paid_claim", None)
     order["updated"] = now_ts()
     save_state()
     await refresh_topic_card(bot, order)
@@ -3560,6 +3954,11 @@ def close_error(order, dev_id: int):
         return None  # завершённый заказ: тему может удалить любой исполнитель
     if order["dev_id"] not in (None, dev_id) and not is_owner(dev_id):
         return MSG_OTHER_DEV
+    if order.get("paid_claim") and order["stage"] == 3 and not is_owner(dev_id):
+        return (
+            "⚠️ Клиент сообщил об оплате. Проверь перевод: «Оплата получена» — или отметь"
+            " в приложении «Оплата не пришла»."
+        )
     if order["stage"] >= 4 and not is_owner(dev_id):
         return (
             "💰 Заказ уже оплачен — закрыть его может только владелец."
@@ -3633,16 +4032,25 @@ async def d_transfer_to(callback: CallbackQuery, bot: Bot):
     order = await dev_guard(callback, int(parts[2]))
     if not order:
         return
-    new_dev = int(parts[3])
+    async def confirmed():
+        await callback.answer("Заказ передан")
+        await safe_delete(callback.message)
+
+    error = await act_transfer(bot, order, callback.from_user.id, int(parts[3]), on_ok=confirmed)
+    if error:
+        await callback.answer(error, show_alert=True)
+
+
+@locked
+async def act_transfer(bot: Bot, order, actor_id: int, new_dev: int, on_ok=None):
+    if not is_dev_id(actor_id):
+        return f"⛔ Твоего ID ({actor_id}) нет в списке исполнителей"
     if order["status"] != "active" or order["dev_id"] is None:
-        await callback.answer("Передавать можно только взятый заказ", show_alert=True)
-        return
-    if not can_transfer(order, callback.from_user.id):
-        await callback.answer("⚠️ Заказ закреплён за другим исполнителем", show_alert=True)
-        return
+        return "Передавать можно только взятый заказ"
+    if not can_transfer(order, actor_id):
+        return MSG_OTHER_DEV
     if new_dev not in DEV_IDS or new_dev == order["dev_id"]:
-        await callback.answer("Этому исполнителю передать нельзя", show_alert=True)
-        return
+        return "Этому исполнителю передать нельзя"
 
     old_dev = order["dev_id"]
     old_name = order.get("dev_name") or await get_dev_name(bot, old_dev)
@@ -3653,8 +4061,7 @@ async def d_transfer_to(callback: CallbackQuery, bot: Bot):
     order["updated"] = now_ts()
     save_state()
 
-    await callback.answer("Заказ передан")
-    await safe_delete(callback.message)
+    await run_hook(on_ok)
     await reset_dev_session(bot, order)
     await refresh_topic_card(bot, order)
     # Панель закроется у старого исполнителя и откроется у нового
@@ -3673,6 +4080,7 @@ async def d_transfer_to(callback: CallbackQuery, bot: Bot):
             ttl=60,
         )
     await log_history(bot, order, f"передан: {esc(old_name)} → {esc(new_name)}")
+    return None
 
 
 @router.callback_query(F.data.startswith("d_xferq_"))
@@ -3680,12 +4088,25 @@ async def d_transfer_to_queue(callback: CallbackQuery, bot: Bot):
     order = await dev_guard(callback, int(callback.data.split("_")[2]))
     if not order:
         return
+
+    async def confirmed():
+        await callback.answer("Заказ возвращён в очередь")
+        await safe_delete(callback.message)
+
+    error = await act_release(bot, order, callback.from_user.id, on_ok=confirmed)
+    if error:
+        await callback.answer(error, show_alert=True)
+
+
+@locked
+async def act_release(bot: Bot, order, actor_id: int, on_ok=None):
+    """Возвращает заказ в общую очередь."""
+    if not is_dev_id(actor_id):
+        return f"⛔ Твоего ID ({actor_id}) нет в списке исполнителей"
     if order["status"] != "active" or order["dev_id"] is None:
-        await callback.answer("Заказ и так свободен", show_alert=True)
-        return
-    if not can_transfer(order, callback.from_user.id):
-        await callback.answer("⚠️ Заказ закреплён за другим исполнителем", show_alert=True)
-        return
+        return "Заказ и так свободен"
+    if not can_transfer(order, actor_id):
+        return MSG_OTHER_DEV
 
     old_dev = order["dev_id"]
     old_name = order.get("dev_name") or await get_dev_name(bot, old_dev)
@@ -3697,8 +4118,7 @@ async def d_transfer_to_queue(callback: CallbackQuery, bot: Bot):
     order["updated"] = now_ts()
     save_state()
 
-    await callback.answer("Заказ возвращён в очередь")
-    await safe_delete(callback.message)
+    await run_hook(on_ok)
     await reset_dev_session(bot, order)
     await refresh_topic_card(bot, order)
     # Панель закроется у прежнего исполнителя, заказ снова получит кнопку «Взять»
@@ -3709,6 +4129,7 @@ async def d_transfer_to_queue(callback: CallbackQuery, bot: Bot):
     await log_history(bot, order, f"в очередь · {esc(old_name)}")
     if regress:
         await safe_push_client_status(bot, order)
+    return None
 
 
 # --- закрытие заказа / удаление темы ---
@@ -3756,17 +4177,24 @@ async def d_close_yes(callback: CallbackQuery, bot: Bot):
     order = await dev_guard(callback, int(callback.data.split("_")[2]))
     if not order:
         return
-    err = close_error(order, callback.from_user.id)
-    if err:
-        await callback.answer(err, show_alert=True)
-        return
+    error = await act_close(
+        bot, order, callback.from_user, on_ok=lambda: callback.answer("Заказ закрыт!")
+    )
+    if error:
+        await callback.answer(error, show_alert=True)
 
-    was_active = order["status"] == "active"
-    if was_active:
+
+@locked
+async def act_close(bot: Bot, order, actor, on_ok=None):
+    """Закрывает заказ (или убирает тему уже завершённого)."""
+    err = close_error(order, actor.id)
+    if err:
+        return err
+    if order["status"] == "active":
         finish_order(order, "cancelled")
-        await log_history(
-            bot, order, f"закрыт · {esc(callback.from_user.full_name)}"
-        )
+        await run_hook(on_ok)
+        on_ok = None
+        await log_history(bot, order, f"закрыт · {esc(actor.full_name)}")
         for old_id in (order.get("status_msg_id"), order.get("pay_msg_id")):
             if old_id:
                 try:
@@ -3782,13 +4210,14 @@ async def d_close_yes(callback: CallbackQuery, bot: Bot):
         except Exception:
             pass
 
-    await callback.answer("Заказ закрыт!")
+    await run_hook(on_ok)
     try:
         await bot.delete_forum_topic(
             chat_id=WORK_GROUP_ID, message_thread_id=order["thread_id"]
         )
     except Exception:
         logging.exception("Не удалось удалить тему заказа №%s", order["no"])
+    return None
 
 
 # ===================== РАЗРАБОТЧИКИ: СООБЩЕНИЯ В ТЕМЕ =====================
@@ -3905,6 +4334,7 @@ async def dev_to_client_chat(message: Message, bot: Bot):
     try:
         await tg_call(message.copy_to, order["user_id"])
         touch_order(order)
+        mark_message(order, "dev")
     except Exception:
         logging.exception("Не удалось отправить сообщение клиенту %s", order["user_id"])
         await message.reply("⚠️ Не удалось доставить сообщение клиенту.")
@@ -3939,6 +4369,19 @@ class AntiFlood(BaseMiddleware):
             return None  # чужие группы и каналы бот не обслуживает
         user = event.from_user
         if user is None or user.is_bot:
+            return None
+        # В рабочей группе клиентские кнопки может нажимать только команда
+        # (у кнопок d_… своя проверка с понятным ответом)
+        if (
+            isinstance(event, CallbackQuery)
+            and chat.id == WORK_GROUP_ID
+            and not is_dev_id(user.id)
+            and not str(event.data or "").startswith("d_")
+        ):
+            try:
+                await event.answer("Нет доступа")
+            except Exception:
+                pass
             return None
         if user.id in banned and not is_dev_id(user.id):
             if isinstance(event, CallbackQuery):
@@ -4024,7 +4467,7 @@ async def cleanup_loop(bot: Bot):
                 and now_ts() - o.get("updated", 0) > DELIVERED_AUTO_DONE
             ]:
                 try:
-                    await complete_order(bot, order, "автоматически, 3 дня без сообщений")
+                    await act_auto_done(bot, order)
                 except Exception:
                     logging.exception("Не удалось автозавершить заказ №%s", order["no"])
         except Exception:
@@ -4048,7 +4491,43 @@ async def restore_migrated(bot: Bot, migrated: list):
             logging.exception("Не удалось обновить перенесённый заказ №%s", no)
 
 
+async def start_webapp(bot: Bot):
+    """Запускает мини-приложение. Если что-то не так, бот всё равно работает."""
+    try:
+        import webapp
+
+        runner = await webapp.start(sys.modules[__name__], bot, WEBAPP_HOST, WEBAPP_PORT)
+    except Exception:
+        logging.exception("Мини-приложение не запустилось (бот работает без него)")
+        return None
+    logging.info("Мини-приложение слушает порт %s", WEBAPP_PORT)
+    if not WEBAPP_URL:
+        logging.warning("Не задан WEBAPP_URL — кнопка приложения в боте не появится")
+    elif not WEBAPP_URL.startswith("https://"):
+        logging.error("WEBAPP_URL должен начинаться с https://")
+    return runner
+
+
+async def set_app_menu_button(bot: Bot):
+    """Кнопка приложения слева от строки ввода в личке с ботом."""
+    if not WEBAPP_URL:
+        return
+    try:
+        from aiogram.types import MenuButtonWebApp
+
+        await bot.set_chat_menu_button(
+            menu_button=MenuButtonWebApp(text="Приложение", web_app=WebAppInfo(url=WEBAPP_URL))
+        )
+    except Exception:
+        logging.exception("Не удалось поставить кнопку меню — проверь WEBAPP_URL")
+
+
 async def main():
+    global WEBAPP_URL
+    if WEBAPP_URL and not WEBAPP_URL.startswith("https://"):
+        logging.error("WEBAPP_URL без https:// — Telegram такой адрес не примет, кнопки отключены")
+        WEBAPP_URL = ""
+    move_old_state()
     migrated = load_state()
     if save_state(durable=True):
         logging.info("Файл состояния: %s", os.path.abspath(STATE_FILE))
@@ -4130,12 +4609,16 @@ async def main():
             logging.exception(
                 "Не удалось создать тему «%s» — дай боту право «Управление темами»", name
             )
+    web_runner = await start_webapp(bot)
+    await set_app_menu_button(bot)
     print("Бот успешно запущен!")
     cleanup_task = asyncio.create_task(cleanup_loop(bot))
     try:
         await dp.start_polling(bot)
     finally:
         cleanup_task.cancel()
+        if web_runner:
+            await web_runner.cleanup()
 
 
 if __name__ == "__main__":
