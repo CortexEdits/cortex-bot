@@ -789,6 +789,25 @@ def app_btn(text, go: str = "", style=None):
         return InlineKeyboardButton(**kwargs)
 
 
+PAY_READY = -1  # реквизиты клиенту доступны в приложении (сообщения в чате больше нет)
+
+
+def order_app_btn(style="primary"):
+    """Главная кнопка «Заказать эдит»: приложение, а без WEBAPP_URL — старый выбор тарифа."""
+    if WEBAPP_URL:
+        return app_btn("🎬 Заказать эдит", "order", style=style)
+    return btn("🎬 Заказать эдит", "menu_order", style=style)
+
+
+def card_kb(order):
+    """Кнопка под карточкой заказа в рабочей теме: открыть заказ в приложении.
+    В группах кнопки web_app запрещены, поэтому ссылка ведёт в бота, а он открывает приложение."""
+    username = bot_info.get("username")
+    if not (WEBAPP_URL and username) or order["status"] != "active":
+        return None
+    return kb([[btn("📱 Открыть в приложении", url=f"https://t.me/{username}?start=job_{order['no']}")]])
+
+
 def pay_amount(order):
     return order.get("pay_amount") or order["price"]
 
@@ -854,33 +873,26 @@ def preview_info(messages):
 def main_menu_text(user_id: int) -> str:
     text = (
         "🖤 <b>CORTEX EDITS</b>\n"
-        "<i>Стильные эдиты для твоей техники</i>\n\n"
-        "🚲 BMX и МТБ  ·  🛴 Самокаты  ·  🏍 Мото и питбайки\n\n"
-        "Выбирай раздел 👇"
+        "<i>Эдиты для твоей техники</i>\n\n"
+        "🚲 BMX · 🛴 Самокаты · 🏍 Мото"
     )
     order_no = user_active.get(user_id)
     if order_no:
         order = orders[order_no]
         text += (
-            f"\n\n📦 <b>Твой заказ №{order['no']}</b>\n"
-            f"{progress_bar(order['stage'])}  Шаг {order['stage']} из {TOTAL_STEPS}"
+            f"\n\n🖤 <b>Заказ №{order['no']}</b>\n"
+            f"{progress_bar(order['stage'])} {order['stage']}/{TOTAL_STEPS}"
             f" · {STEP_NAMES[order['stage']]}"
         )
     return text
 
 
 def main_menu_kb(user_id: int):
-    orders_label = "📦 Мои заказы"
-    if user_id in user_active:
-        orders_label += " • 1"
+    orders_label = "📦 Заказы" + (" • 1" if user_id in user_active else "")
     rows = [
+        [order_app_btn()],
         [
-            app_btn("🎬 Заказать эдит", "order", style="primary")
-            if WEBAPP_URL
-            else btn("🎬 Заказать эдит", "menu_order", style="primary")
-        ],
-        [
-            btn(orders_label, "menu_orders"),
+            app_btn(orders_label, "orders") if WEBAPP_URL else btn(orders_label, "menu_orders"),
             btn("🛠 Поддержка", "menu_profile"),
         ],
         [btn("⭐ Отзывы и работы", url=REVIEWS_URL)],
@@ -915,27 +927,19 @@ def upload_reply_kb():
 def build_client_text(order) -> str:
     stage = order["stage"]
     descriptions = {
-        1: (
-            "Заявка отправлена — скоро возьмём в работу.\nУточнения можно писать прямо сюда."
-            "\n\n📢 Новости, обновления и изменения — в нашем канале 👇"
-        ),
-        2: "Делаем твой эдит 🎬\nВопросы и уточнения пиши сюда.",
+        1: "Заявка у нас 🖤\nСкоро возьмём в работу. Уточнения — сюда.",
+        2: "Делаем эдит 🖤\nВопросы — сюда.",
         3: (
-            "Превью и реквизиты — в приложении 👇\nНравится — оплати и нажми"
-            " «Я оплатил(а)» там же."
+            "Превью готово 🖤\nПосмотри и оплати в приложении 👇"
             if WEBAPP_URL
-            else "Превью выше 👆\nНравится — оплати по реквизитам ниже ⬇️ и нажми"
-            " «Я оплатил(а)».\nНет реквизитов? Нажми «Как оплатить?»."
+            else "Превью выше 👆\nНравится — оплати и нажми «Я оплатил(а)»."
         ),
-        4: "Оплата получена ✅\nГотовим файл — пришлём сюда.",
-        5: (
-            "Эдит выше 👆\nВсё хорошо — нажми «Завершить заказ». Нужны правки?"
-            " Просто напиши сюда."
-        ),
+        4: "Оплата получена ✅\nГотовим файл.",
+        5: "Готово 🖤\nВсё ок — жми «Завершить». Правки — просто напиши.",
     }
     return (
-        f"📦 <b>Заказ №{order['no']}</b> · {esc(str(pay_amount(order)))} ₽\n"
-        f"{progress_bar(stage)}  Шаг {stage} из {TOTAL_STEPS} · {STEP_NAMES[stage]}\n\n"
+        f"🖤 <b>Заказ №{order['no']}</b> · {esc(str(pay_amount(order)))} ₽\n"
+        f"{progress_bar(stage)} {stage}/{TOTAL_STEPS} · {STEP_NAMES[stage]}\n\n"
         f"<blockquote>{descriptions[stage]}</blockquote>"
     )
 
@@ -945,9 +949,9 @@ def client_status_kb(order):
     rows = []
     if WEBAPP_URL and order["status"] == "active":
         if stage == 3:
-            rows.append([app_btn("💳 Превью и оплата", "orders", style="success")])
+            rows.append([app_btn("💳 Оплатить", "orders", style="success")])
         else:
-            rows.append([app_btn("📱 Статус в приложении", "orders")])
+            rows.append([app_btn("📱 Статус", "orders")])
     elif order["status"] == "active" and stage == 3 and not order.get("pay_msg_id"):
         rows.append([btn("💳 Как оплатить?", f"c_req_{no}", style="success")])
     if order["status"] == "active" and stage == 5:
@@ -955,11 +959,7 @@ def client_status_kb(order):
     if stage == 1:
         rows.append([btn("📢 Наш канал", url=CHANNEL_URL, style="primary")])
     if order["status"] == "active" and stage <= 3:
-        rows.append([btn("❌ Отменить заказ", f"c_cancel_{no}", style="danger")])
-    rows.append([
-        btn("📦 Мои заказы", "menu_orders"),
-        btn("🏠 Главное меню", "menu_home"),
-    ])
+        rows.append([btn("❌ Отменить", f"c_cancel_{no}", style="danger")])
     return kb(rows)
 
 
@@ -1917,6 +1917,15 @@ async def cmd_start(message: Message, bot: Bot):
         if payload == "requisites":
             await show_requisites(bot, message.from_user.id)
         return
+    if payload.startswith("job_") and payload[4:].isdigit() and is_staff(message.from_user):
+        no = int(payload[4:])
+        if no in orders and WEBAPP_URL:
+            await message.answer(
+                f"🖤 <b>Заказ №{no}</b>",
+                reply_markup=kb([[app_btn("📱 Открыть заказ", f"job_{no}", style="primary")]]),
+                parse_mode="HTML",
+            )
+            return
     if drafts.pop(message.chat.id, None) is not None:
         await remove_reply_kb(bot, message.chat.id)
     await show_main_menu(bot, message.chat.id)
@@ -1938,8 +1947,7 @@ async def cb_menu_private(callback: CallbackQuery):
 async def cb_menu_profile(callback: CallbackQuery, bot: Bot):
     await callback.answer()
     text = (
-        "🛠 <b>Поддержка</b>\n\n"
-        "Вопросы, идеи или нашёл ошибку — пиши:\n"
+        "🛠 <b>Поддержка</b>\n"
         f"👉 {esc(SUPPORT_USERNAME)}"
     )
     await bot.send_message(
@@ -1951,6 +1959,15 @@ async def cb_menu_profile(callback: CallbackQuery, bot: Bot):
 @router.callback_query(F.data == "menu_orders")
 async def cb_menu_orders(callback: CallbackQuery, bot: Bot):
     await callback.answer()
+    if WEBAPP_URL:  # заказы живут в приложении
+        await bot.send_message(
+            callback.from_user.id,
+            "📦 <b>Заказы — в приложении</b>",
+            reply_markup=kb([[app_btn("📦 Открыть заказы", "orders", style="primary")]]),
+            parse_mode="HTML",
+        )
+        await leave_screen(callback)
+        return
     text, markup = orders_screen(callback.from_user.id)
     await bot.send_message(
         callback.from_user.id, text, reply_markup=markup, parse_mode="HTML"
@@ -1962,10 +1979,12 @@ async def show_has_active_order(bot: Bot, user_id: int):
     order = orders[user_active[user_id]]
     await bot.send_message(
         user_id,
-        f"📦 <b>У тебя уже есть заказ №{order['no']}</b>\n"
-        "<i>Новый можно оформить, когда он будет выдан или отменён.</i>",
+        f"🖤 <b>Заказ №{order['no']} уже в работе</b>\n"
+        "<i>Новый — когда этот будет готов или отменён.</i>",
         reply_markup=kb([
-            [btn("📦 Мои заказы", "menu_orders", style="primary")],
+            [app_btn("📦 Открыть заказ", "orders", style="primary")]
+            if WEBAPP_URL
+            else [btn("📦 Мои заказы", "menu_orders", style="primary")],
             [btn("🏠 Главное меню", "menu_home")],
         ]),
         parse_mode="HTML",
@@ -1975,8 +1994,8 @@ async def show_has_active_order(bot: Bot, user_id: int):
 async def send_orders_closed(bot: Bot, user_id: int):
     await bot.send_message(
         user_id,
-        "⏸ <b>Приём заказов временно закрыт</b>\n"
-        "<i>Новости и открытие — в нашем канале 👇</i>",
+        "⏸ <b>Приём заказов закрыт</b>\n"
+        "<i>Открытие — в канале 👇</i>",
         reply_markup=kb([
             [btn("📢 Наш канал", url=CHANNEL_URL, style="primary")],
             [btn("🏠 Главное меню", "menu_home")],
@@ -2004,8 +2023,7 @@ async def cb_menu_order(callback: CallbackQuery, bot: Bot):
     if WEBAPP_URL:
         await bot.send_message(
             user_id,
-            "🎬 <b>Заказ эдита — в приложении</b>\n<i>Выбери тариф, опиши пожелания, "
-            "потом скинешь исходники сюда в чат.</i>",
+            "🎬 <b>Заказ — в приложении</b>\n<i>Исходники потом скинешь сюда.</i>",
             reply_markup=kb([
                 [app_btn("🎬 Заказать эдит", "order", style="primary")],
                 [btn("🏠 Главное меню", "menu_home")],
@@ -2053,10 +2071,10 @@ async def cb_select_price(callback: CallbackQuery, bot: Bot):
         return
     await callback.answer()
     text = (
-        f"🎬 <b>Эдит за {esc(price)} ₽</b>\n\n"
-        "<blockquote>1️⃣ Скидываешь исходники\n"
-        "2️⃣ Мы показываем превью\n"
-        "3️⃣ Оплачиваешь — получаешь готовый файл</blockquote>"
+        f"🖤 <b>Эдит за {esc(price)} ₽</b>\n\n"
+        "<blockquote>1 · исходники\n"
+        "2 · превью\n"
+        "3 · оплата и файл</blockquote>"
     )
     await bot.send_message(
         callback.from_user.id, text, reply_markup=tariff_kb(price), parse_mode="HTML"
@@ -2073,8 +2091,7 @@ async def cb_how_to_shoot(callback: CallbackQuery, bot: Bot):
         return
     await callback.answer()
     caption = (
-        f"🎥 <b>Пример · тариф {esc(price)} ₽</b>\n"
-        "<i>Так выглядит эдит этого тарифа 👆</i>"
+        f"🎥 <b>Пример · {esc(price)} ₽</b>"
     )
     markup = kb([
         [btn("📥 Скинуть исходники", f"src_{price}", style="success")],
@@ -2092,7 +2109,7 @@ async def cb_how_to_shoot(callback: CallbackQuery, bot: Bot):
     except Exception:
         await bot.send_message(
             callback.from_user.id,
-            f"{caption}\n\n⚠️ <i>(Видео-пример временно недоступен)</i>",
+            f"{caption}\n\n<i>Видео скоро появится</i>",
             reply_markup=markup,
             parse_mode="HTML",
         )
@@ -2130,10 +2147,9 @@ async def cb_start_upload(callback: CallbackQuery, bot: Bot):
         }
 
     text = (
-        "📥 <b>Скидывай исходники</b>\n\n"
-        "Видео, фото, музыку и пожелания — всё сюда.\n"
-        "Когда закончишь — нажми «Готово».\n\n"
-        "💡 <i>Видео лучше файлом — без потери качества</i>"
+        "📥 <b>Кидай исходники</b>\n"
+        "Видео, фото, музыка, пожелания. Потом «Готово».\n\n"
+        "<i>Видео лучше файлом</i>"
     )
     await bot.send_message(
         user_id, text, reply_markup=upload_reply_kb(), parse_mode="HTML"
@@ -2173,11 +2189,11 @@ async def start_app_draft(bot: Bot, user_id: int, price: str, app: dict):
     # сначала пишем клиенту: если не получилось, заявку не заводим
     await bot.send_message(
         user_id,
-        f"📱 <b>Заявка из приложения</b> · {esc(price)} ₽\n\n"
+        f"🖤 <b>Заявка</b> · {esc(price)} ₽\n\n"
         f"<blockquote>{brief}</blockquote>\n"
-        "📥 <b>Теперь скинь исходники сюда</b> — видео, фото, музыку.\n"
-        "Когда закончишь — нажми «Готово».\n\n"
-        "💡 <i>Видео лучше файлом — без потери качества</i>",
+        "📥 <b>Кидай исходники сюда</b>\n"
+        "Потом «Готово».\n\n"
+        "<i>Видео лучше файлом</i>",
         reply_markup=upload_reply_kb(),
         parse_mode="HTML",
         disable_web_page_preview=True,
@@ -2237,24 +2253,22 @@ async def draft_done(message: Message, bot: Bot):
     if not draft:
         await remove_reply_kb(bot, user_id)
         await message.answer(
-            "Не вижу активной заявки 🤔 Нажми «Главное меню» → «Заказать эдит».",
-            reply_markup=back_to_menu_kb(),
+            "Нет активной заявки.",
+            reply_markup=kb([[order_app_btn()]]),
         )
         return
 
     messages = draft["messages"]
     if not messages:
         await message.answer(
-            "🫥 Пока пусто — я ничего не получил.\nСкинь видео или фото, а"
-            f" потом снова жми «{BTN_DONE}»."
+            f"Пока пусто. Скинь файлы и снова жми «{BTN_DONE}»."
         )
         return
 
     media_count, text_count, wishes = analyze_draft(messages)
     if REQUIRE_MEDIA and media_count == 0:
         await message.answer(
-            "📝 Текст получил, но исходников пока нет.\nДобавь хотя бы одно"
-            " видео или фото и жми «Готово» ещё раз."
+            "Нужно хотя бы одно видео или фото. Добавь и жми «Готово»."
         )
         return
 
@@ -2265,8 +2279,8 @@ async def draft_done(message: Message, bot: Bot):
             pass
 
     text = (
-        "🔎 <b>Проверь заявку</b>\n\n"
-        f"🎞 Файлов: <b>{media_count}</b>  ·  💰 Тариф: <b>{esc(str(draft['price']))} ₽</b>\n\n"
+        "🖤 <b>Проверь заявку</b>\n\n"
+        f"🎞 Файлов: <b>{media_count}</b> · 💰 <b>{esc(str(draft['price']))} ₽</b>\n\n"
         + (
             "<blockquote>"
             + "\n".join(esc(line) for line in app_lines(draft["app"]))
@@ -2277,9 +2291,9 @@ async def draft_done(message: Message, bot: Bot):
         + (
             ""
             if draft.get("app") and not wishes
-            else f"📝 <b>Пожелания</b>\n{format_wishes(wishes)}\n\n"
+            else f"📝 {format_wishes(wishes)}\n\n"
         )
-        + "<i>Чего-то не хватает? Пришли ещё и снова нажми «Готово».</i>"
+        + "<i>Не хватает чего-то? Докинь и снова «Готово».</i>"
     )
     sent = await message.answer(
         text,
@@ -2307,11 +2321,8 @@ async def cancel_draft(bot: Bot, user_id: int):
     await remove_reply_kb(bot, user_id)
     await bot.send_message(
         user_id,
-        "✖ <b>Заявка отменена</b>\n<i>Ничего не отправлено.</i>",
-        reply_markup=kb([
-            [btn("🎬 Выбрать тариф", "menu_order", style="primary")],
-            [btn("🏠 Главное меню", "menu_home")],
-        ]),
+        "✖ <b>Заявка отменена</b>",
+        reply_markup=kb([[order_app_btn()]]),
         parse_mode="HTML",
     )
 
@@ -2516,7 +2527,7 @@ def topic_kb(order):
 async def refresh_topic_card(bot: Bot, order):
     """Обновляет карточку заказа в теме (или создаёт заново, если её нет)."""
     text = build_topic_text(order)
-    markup = None  # кнопки живут в нижнем сообщении-пульте
+    markup = card_kb(order)  # остальные кнопки живут в нижнем сообщении-пульте
     msg_id = order.get("topic_msg_id")
     if msg_id:
         try:
@@ -2981,9 +2992,8 @@ async def client_message(message: Message, bot: Bot):
         if now - last_hint.get(user_id, 0) > 30:
             last_hint[user_id] = now
             await message.answer(
-                "Не вижу активного заказа 🤔\nНажми «Главное меню» → «Заказать"
-                " эдит», чтобы оформить заказ.",
-                reply_markup=back_to_menu_kb(),
+                "Активного заказа нет.",
+                reply_markup=kb([[order_app_btn()]]),
             )
         return
 
@@ -3114,12 +3124,8 @@ async def after_client_cancel(bot: Bot, order, screen_msg_id=None):
     try:
         await bot.send_message(
             user_id,
-            f"✖ <b>Заказ №{order['no']} отменён</b>\nСпасибо, что заглянул. Будем"
-            " рады видеть тебя снова 🖤",
-            reply_markup=kb([
-                [btn("🎬 Заказать эдит", "menu_order", style="primary")],
-                [btn("🏠 Главное меню", "menu_home")],
-            ]),
+            f"✖ <b>Заказ №{order['no']} отменён</b>\nЖдём тебя снова 🖤",
+            reply_markup=kb([[order_app_btn()]]),
             parse_mode="HTML",
         )
     except Exception:
@@ -3164,7 +3170,7 @@ async def act_client_requisites(bot: Bot, order):
     if order["status"] != "active" or order["stage"] != 3:
         return "Сейчас оплата не требуется", True
     if order.get("pay_msg_id"):
-        return "Реквизиты уже отправлены — они в чате с ботом ⬇️", True
+        return "Реквизиты уже в приложении 💳", True
     if not ping_allowed("req", order["no"]):
         return "Исполнитель уже получил запрос — реквизиты скоро придут.", False
     saved = dev_requisites.get(order["dev_id"]) if order["dev_id"] else None
@@ -3172,7 +3178,7 @@ async def act_client_requisites(bot: Bot, order):
         if await send_requisites(bot, order, saved):
             await refresh_topic_card(bot, order)
             await send_panel(bot, order, note="💳 Клиент запросил реквизиты — отправлены")
-            return "Реквизиты отправлены ⬇️", False
+            return "Реквизиты в приложении 💳", False
     await send_panel(
         bot,
         order,
@@ -3464,35 +3470,18 @@ session_batcher = Batcher(flush_session_count)
 
 
 async def send_requisites(bot: Bot, order, text: str) -> bool:
-    """Отдельное сообщение клиенту с реквизитами и кнопкой «Я оплатил(а)»."""
+    """Реквизиты клиенту больше не шлются в чат: они открываются в приложении
+    (превью + кнопка «Оплатить»). Здесь только сохраняем, что клиент их «получил»."""
     user_id = order["user_id"]
-    msg = (
-        f"💳 <b>Оплата заказа №{order['no']}</b> · <b>{esc(str(pay_amount(order)))} ₽</b>\n\n"
-        + "\n".join(requisites_lines(text))
-        + "\n\n<i>Нажми на номер — он скопируется</i>\n"
-        "После перевода нажми кнопку ниже 👇"
-    )
     old = order.get("pay_msg_id")
-    try:
-        sent = await tg_call(
-            bot.send_message,
-            chat_id=user_id,
-            text=msg,
-            reply_markup=kb([[btn("💳 Я оплатил(а)", f"c_paid_{order['no']}", style="success")]]),
-            parse_mode="HTML",
-        )
-    except Exception:
-        logging.exception("Не удалось отправить реквизиты клиенту (заказ №%s)", order["no"])
-        return False
-    order["pay_msg_id"] = sent.message_id
-    order["pay_text"] = text  # что именно увидел клиент — для кнопки «Проверить реквизиты»
+    order["pay_msg_id"] = PAY_READY
+    order["pay_text"] = text  # что именно увидит клиент — для кнопки «Проверить реквизиты»
     save_state()
-    if old:
+    if old and old != PAY_READY:  # старое сообщение с реквизитами из прошлой версии
         try:
             await bot.delete_message(user_id, old)
         except Exception:
             pass
-    # Кнопка «Как оплатить?» в статусе больше не нужна
     status_id = order.get("status_msg_id")
     if status_id:
         try:
@@ -3675,7 +3664,7 @@ async def act_send_upload(bot: Bot, order, dev_id: int):
         saved = dev_requisites.get(dev_id)
         sent_req = await send_requisites(bot, order, saved) if saved else False
         note = "✅ <b>Превью отправлено</b>" + (
-            " · 💳 реквизиты тоже" if sent_req else " · ⚠️ реквизиты не ушли"
+            " · 💳 оплата в приложении" if sent_req else " · ⚠️ реквизитов нет"
         )
     save_state()
     await refresh_topic_card(bot, order)
@@ -3706,13 +3695,10 @@ async def complete_order(bot: Bot, order, by: str):
     try:
         await bot.send_message(
             user_id,
-            f"🎉 <b>Заказ №{order['no']} завершён!</b>\n"
-            "Спасибо, что выбрал CortexEdits 🖤\n\n"
-            "⭐ Понравилось? Оставь отзыв — напиши в поддержку 👇",
+            f"🖤 <b>Заказ №{order['no']} завершён</b>\nСпасибо, что выбрал CortexEdits.",
             reply_markup=kb([
                 [btn("⭐ Оставить отзыв", url=SUPPORT_URL, style="success")],
-                [btn("📢 Канал", url=CHANNEL_URL), btn("🎬 Заказать ещё", "menu_order", style="primary")],
-                [btn("🏠 Главное меню", "menu_home")],
+                [btn("📢 Канал", url=CHANNEL_URL), order_app_btn()],
             ]),
             parse_mode="HTML",
         )
@@ -3813,8 +3799,20 @@ async def act_send_requisites(bot: Bot, order, dev_id: int):
     if problem:
         return problem
     ok = await send_requisites(bot, order, dev_requisites[dev_id])
-    await send_panel(bot, order, note="✅ Реквизиты отправлены" if ok else "⚠️ Реквизиты не ушли")
-    return None if ok else "⚠️ Реквизиты не ушли — возможно, клиент заблокировал бота"
+    if ok:
+        try:
+            await bot.send_message(
+                order["user_id"],
+                f"💳 <b>Заказ №{order['no']}</b>\nРеквизиты — в приложении 👇",
+                reply_markup=kb([[app_btn("💳 Оплатить", "orders", style="success")]])
+                if WEBAPP_URL
+                else None,
+                parse_mode="HTML",
+            )
+        except Exception:
+            ok = False
+    await send_panel(bot, order, note="✅ Реквизиты обновлены" if ok else "⚠️ Клиент не получил уведомление")
+    return None if ok else "⚠️ Не ушло — возможно, клиент заблокировал бота"
 
 
 @locked
@@ -3829,20 +3827,15 @@ async def act_pay_reject(bot: Bot, order, dev_id: int):
     order["updated"] = now_ts()
     last_paid_ping.pop(("paid", order["no"]), None)
     save_state()
-    if order.get("pay_msg_id"):
-        try:
-            await bot.edit_message_reply_markup(
-                chat_id=order["user_id"],
-                message_id=order["pay_msg_id"],
-                reply_markup=kb([[btn("💳 Я оплатил(а)", f"c_paid_{order['no']}", style="success")]]),
-            )
-        except Exception:
-            pass
     try:
         await bot.send_message(
             order["user_id"],
-            f"⏳ Оплата по заказу №{order['no']} пока не найдена.\nПроверь перевод и"
-            " напиши исполнителю прямо сюда.",
+            f"⏳ <b>Заказ №{order['no']}</b>\nОплата пока не найдена. Проверь перевод"
+            " или напиши сюда.",
+            reply_markup=kb([[app_btn("💳 Оплатить", "orders", style="success")]])
+            if WEBAPP_URL
+            else None,
+            parse_mode="HTML",
         )
     except Exception:
         logging.exception("Не удалось написать клиенту (заказ №%s)", order["no"])
@@ -4647,20 +4640,20 @@ async def main():
     await bot.delete_webhook(drop_pending_updates=True)
     if migrated:
         await restore_migrated(bot, migrated)
-    for order in list(orders.values()):
-        if order["status"] != "active":
-            continue
-        try:
-            await refresh_topic_card(bot, order)  # убирает старые кнопки с карточки
-            if order.get("panel_v") != 2:  # один раз переводим старые панели на новую
-                await send_panel(bot, order)
-        except Exception:
-            logging.exception("Не удалось обновить тему заказа №%s", order["no"])
     try:
         me = await bot.get_me()
         bot_info["username"] = me.username
     except Exception:
         logging.exception("Не удалось получить имя бота")
+    for order in list(orders.values()):
+        if order["status"] != "active":
+            continue
+        try:
+            await refresh_topic_card(bot, order)  # обновляет карточку и кнопку «Открыть в приложении»
+            if order.get("panel_v") != 2:  # один раз переводим старые панели на новую
+                await send_panel(bot, order)
+        except Exception:
+            logging.exception("Не удалось обновить тему заказа №%s", order["no"])
     if bot_info["settings_migrated"]:
         # старую тему «Реквизиты» переименовываем в «Настройки», старую инструкцию убираем
         try:
