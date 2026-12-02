@@ -118,7 +118,7 @@ PANEL_LABELS = {
 }
 
 MSG_NO_REQUISITES = (
-    "💳 Сначала сохрани реквизиты: бот → ⚙️ Настройки → 💳 Реквизиты."
+    "💳 Сначала сохрани реквизиты в приложении: Команда → Реквизиты."
     " Они уйдут клиенту вместе с превью."
 )
 
@@ -221,6 +221,7 @@ panel_locks = {}  # {order_no: Lock} — чтобы панель заказа н
 news_items = []  # новости и акции для мини-приложения (новые — первыми)
 order_locks = {}  # {order_no: Lock} — действия над одним заказом идут по очереди
 submitting = set()  # клиенты, чей заказ прямо сейчас создаётся
+promos = {}  # {КОД: {"percent", "max_uses", "used", "users"}} — промокоды (создаёт админ в приложении)
 
 router = Router()
 _create_lock = None
@@ -300,6 +301,7 @@ def save_state(durable: bool = False) -> bool:
         "devs": list(extra_devs),
         "accepting": bool(bot_flags.get("accepting", True)),
         "news": news_items,
+        "promos": promos,
     }
     tmp_path = STATE_FILE + ".tmp"
     try:
@@ -367,6 +369,8 @@ def load_state():
     known_users.update(int(x) for x in data.get("users") or [])
     bot_flags["accepting"] = bool(data.get("accepting", True))
     news_items[:] = data.get("news") or []
+    promos.clear()
+    promos.update(data.get("promos") or {})
     for d in data.get("devs") or []:
         d = int(d)
         if d not in extra_devs:
@@ -758,6 +762,92 @@ async def get_dev_name(bot: Bot, dev_id: int) -> str:
     return name
 
 
+# ===================== ПРИЛОЖЕНИЕ, ПРОМОКОДЫ, ПОДПИСКА =====================
+
+# Подписка на канал перед заказом. Чтобы проверка работала, бот должен быть АДМИНОМ канала.
+# Если бот не админ, проверить подписку нельзя — тогда заказ не блокируется.
+# REQUIRE_SUBSCRIPTION=0 в переменных окружения отключает проверку совсем.
+REQUIRE_SUBSCRIPTION = os.getenv("REQUIRE_SUBSCRIPTION", "1") != "0"
+CHANNEL_CHAT = os.getenv("CHANNEL_CHAT") or "@" + CHANNEL_URL.rstrip("/").split("/")[-1]
+_sub_ok = {}  # {user_id: до какого момента считаем подписанным}
+PROMO_RE = re.compile(r"^[A-Z0-9_-]{3,20}$")
+
+
+def app_url(go: str = "") -> str:
+    return f"{WEBAPP_URL}?go={go}" if go else WEBAPP_URL
+
+
+def app_btn(text, go: str = "", style=None):
+    """Кнопка, которая открывает мини-приложение (go: order / orders / req)."""
+    kwargs = {"text": text, "web_app": WebAppInfo(url=app_url(go))}
+    if style:
+        kwargs["style"] = style
+    try:
+        return InlineKeyboardButton(**kwargs)
+    except Exception:
+        kwargs.pop("style", None)
+        return InlineKeyboardButton(**kwargs)
+
+
+def pay_amount(order):
+    return order.get("pay_amount") or order["price"]
+
+
+def discounted(price, percent: int) -> int:
+    return max(1, (int(price) * (100 - int(percent)) + 50) // 100)
+
+
+def promo_check(code, user_id: int):
+    """(промокод или None, ошибка или None). Пустой код — не ошибка."""
+    code = str(code or "").strip().upper()
+    if not code:
+        return None, None
+    promo = promos.get(code)
+    if not promo:
+        return None, "Такого промокода нет"
+    if promo.get("max_uses") and promo.get("used", 0) >= promo["max_uses"]:
+        return None, "Промокод уже закончился"
+    if user_id in promo.get("users", []):
+        return None, "Ты уже использовал(а) этот промокод"
+    return {"code": code, "percent": int(promo["percent"])}, None
+
+
+async def is_subscribed(bot: Bot, user_id: int) -> bool:
+    if not REQUIRE_SUBSCRIPTION or is_dev_id(user_id):
+        return True
+    if _sub_ok.get(user_id, 0) > time.monotonic():
+        return True
+    try:
+        member = await bot.get_chat_member(CHANNEL_CHAT, user_id)
+    except Exception:
+        logging.warning("Не удалось проверить подписку на %s — сделай бота админом канала", CHANNEL_CHAT)
+        return True
+    if member.status in ("left", "kicked") or getattr(member, "is_member", True) is False:
+        return False
+    if len(_sub_ok) > 5000:
+        _sub_ok.clear()
+    _sub_ok[user_id] = time.monotonic() + 600
+    return True
+
+
+def preview_info(messages):
+    """Какой файл из превью показать клиенту в приложении (видео или картинка)."""
+    for m in messages:
+        if m.video:
+            f, kind, mime = m.video, "video", m.video.mime_type or "video/mp4"
+        elif m.animation:
+            f, kind, mime = m.animation, "video", m.animation.mime_type or "video/mp4"
+        elif m.photo:
+            f, kind, mime = m.photo[-1], "photo", "image/jpeg"
+        elif m.document and (m.document.mime_type or "").startswith(("video/", "image/")) \
+                and m.document.mime_type != "image/svg+xml":
+            f, kind, mime = m.document, "video" if m.document.mime_type.startswith("video/") else "photo", m.document.mime_type
+        else:
+            continue
+        return {"kind": kind, "file_id": f.file_id, "size": f.file_size or 0, "mime": mime}
+    return None
+
+
 # ===================== ТЕКСТЫ И КЛАВИАТУРЫ: КЛИЕНТ =====================
 
 
@@ -784,7 +874,11 @@ def main_menu_kb(user_id: int):
     if user_id in user_active:
         orders_label += " • 1"
     rows = [
-        [btn("🎬 Заказать эдит", "menu_order", style="primary")],
+        [
+            app_btn("🎬 Заказать эдит", "order", style="primary")
+            if WEBAPP_URL
+            else btn("🎬 Заказать эдит", "menu_order", style="primary")
+        ],
         [
             btn(orders_label, "menu_orders"),
             btn("🛠 Поддержка", "menu_profile"),
@@ -792,10 +886,6 @@ def main_menu_kb(user_id: int):
         [btn("⭐ Отзывы и работы", url=REVIEWS_URL)],
         [btn("🔒 Приватный канал", "menu_private")],
     ]
-    if WEBAPP_URL:
-        rows.insert(0, [InlineKeyboardButton(
-            text="📱 Открыть приложение", web_app=WebAppInfo(url=WEBAPP_URL)
-        )])
     if is_dev_id(user_id):
         rows.append([btn("⚙️ Настройки", "menu_settings")])
     return kb(rows)
@@ -831,7 +921,10 @@ def build_client_text(order) -> str:
         ),
         2: "Делаем твой эдит 🎬\nВопросы и уточнения пиши сюда.",
         3: (
-            "Превью выше 👆\nНравится — оплати по реквизитам ниже ⬇️ и нажми"
+            "Превью и реквизиты — в приложении 👇\nНравится — оплати и нажми"
+            " «Я оплатил(а)» там же."
+            if WEBAPP_URL
+            else "Превью выше 👆\nНравится — оплати по реквизитам ниже ⬇️ и нажми"
             " «Я оплатил(а)».\nНет реквизитов? Нажми «Как оплатить?»."
         ),
         4: "Оплата получена ✅\nГотовим файл — пришлём сюда.",
@@ -841,7 +934,7 @@ def build_client_text(order) -> str:
         ),
     }
     return (
-        f"📦 <b>Заказ №{order['no']}</b> · {esc(str(order['price']))} ₽\n"
+        f"📦 <b>Заказ №{order['no']}</b> · {esc(str(pay_amount(order)))} ₽\n"
         f"{progress_bar(stage)}  Шаг {stage} из {TOTAL_STEPS} · {STEP_NAMES[stage]}\n\n"
         f"<blockquote>{descriptions[stage]}</blockquote>"
     )
@@ -850,7 +943,12 @@ def build_client_text(order) -> str:
 def client_status_kb(order):
     no, stage = order["no"], order["stage"]
     rows = []
-    if order["status"] == "active" and stage == 3 and not order.get("pay_msg_id"):
+    if WEBAPP_URL and order["status"] == "active":
+        if stage == 3:
+            rows.append([app_btn("💳 Превью и оплата", "orders", style="success")])
+        else:
+            rows.append([app_btn("📱 Статус в приложении", "orders")])
+    elif order["status"] == "active" and stage == 3 and not order.get("pay_msg_id"):
         rows.append([btn("💳 Как оплатить?", f"c_req_{no}", style="success")])
     if order["status"] == "active" and stage == 5:
         rows.append([btn("✅ Завершить заказ", f"c_done_{no}", style="success")])
@@ -1041,7 +1139,7 @@ def topic_link(thread_id: int) -> str:
 
 def price_int(order) -> int:
     try:
-        return int(order.get("price") or 0)
+        return int(order.get("pay_amount") or order.get("price") or 0)
     except (TypeError, ValueError):
         return 0
 
@@ -1229,12 +1327,14 @@ def requisites_problem(dev_id):
         return (
             "💳 Сохранённые реквизиты не прошли проверку: "
             + " ".join(errors)
-            + " Обнови их: бот → ⚙️ Настройки → 💳 Реквизиты."
+            + " Обнови их в приложении: Команда → Реквизиты."
         )
     return None
 
 
 def requisites_link_kb():
+    if WEBAPP_URL:
+        return kb([[app_btn("💳 Добавить реквизиты", "req", style="primary")]])
     username = bot_info.get("username")
     if not username:
         return None
@@ -1244,33 +1344,14 @@ def requisites_link_kb():
 
 
 async def show_requisites(bot: Bot, uid: int):
-    saved = dev_requisites.get(uid)
-    if saved:
-        errors, warnings, found = check_requisites(saved)
-        if errors:
-            status = ["⚠️ <b>Проверка не пройдена:</b>"] + [f"▪️ {e}" for e in errors]
-            status.append("<i>Обнови реквизиты, иначе превью не отправится.</i>")
-        else:
-            status = ["✅ <b>Проверка пройдена</b>"] + [f"⚠️ {w}" for w in warnings]
-        text = (
-            "💳 <b>Твои реквизиты</b>\n\n"
-            + "\n".join(requisites_lines(saved))
-            + "\n\n"
-            + "\n".join(status)
-            + "\n\n<i>Бот сам отправит их клиенту вместе с превью.</i>"
-        )
-        row = [
-            btn("✏️ Изменить", "set_req_edit", style="primary"),
-            btn("🗑 Удалить", "set_req_del", style="danger"),
-        ]
-    else:
-        text = (
-            "💳 <b>Реквизиты не сохранены</b>\n"
-            "<i>Сохрани их — и бот будет отправлять их клиентам сам, "
-            "вместе с превью. Без реквизитов превью отправить нельзя.</i>"
-        )
-        row = [btn("➕ Добавить", "set_req_edit", style="success")]
-    await bot.send_message(uid, text, reply_markup=kb([row]), parse_mode="HTML")
+    """Реквизиты теперь меняются только в мини-приложении."""
+    text = (
+        "💳 <b>Реквизиты — в приложении</b>\n"
+        "<i>Открой «Команда» → «Реквизиты», сохрани их там — бот сам отправит клиенту "
+        "вместе с превью.</i>"
+    )
+    markup = kb([[app_btn("💳 Открыть реквизиты", "req", style="primary")]]) if WEBAPP_URL else None
+    await bot.send_message(uid, text, reply_markup=markup, parse_mode="HTML")
 
 
 # ---------- заказы и статистика исполнителя ----------
@@ -1644,17 +1725,9 @@ async def settings_input(message: Message, bot: Bot):
 
 # --- кнопки под сообщениями настроек ---
 async def ask_requisites(bot: Bot, uid: int):
-    settings_wait[uid] = {"kind": "req"}
+    settings_wait.pop(uid, None)
     req_pending.pop(uid, None)
-    await bot.send_message(
-        uid,
-        "💳 Пришли реквизиты <b>одним сообщением</b>: номер карты или телефон для СБП,"
-        " имя получателя и банк.\n"
-        "<i>Например: +7 999 123-45-67 · Иван И. · Т-Банк</i>\n\n"
-        "Я проверю номер и покажу, как это выглядит, — потом нажмёшь «Сохранить».",
-        reply_markup=cancel_input_kb(),
-        parse_mode="HTML",
-    )
+    await show_requisites(bot, uid)
 
 
 @router.callback_query(F.data == "set_req_edit")
@@ -1928,6 +2001,20 @@ async def cb_menu_order(callback: CallbackQuery, bot: Bot):
         await leave_screen(callback)
         return
 
+    if WEBAPP_URL:
+        await bot.send_message(
+            user_id,
+            "🎬 <b>Заказ эдита — в приложении</b>\n<i>Выбери тариф, опиши пожелания, "
+            "потом скинешь исходники сюда в чат.</i>",
+            reply_markup=kb([
+                [app_btn("🎬 Заказать эдит", "order", style="primary")],
+                [btn("🏠 Главное меню", "menu_home")],
+            ]),
+            parse_mode="HTML",
+        )
+        await leave_screen(callback)
+        return
+
     caption = (
         f"💰 <b>Выбери тариф</b> 👇"
     )
@@ -1952,7 +2039,7 @@ async def cb_menu_order(callback: CallbackQuery, bot: Bot):
 def tariff_kb(price: str):
     return kb([
         [btn("📥 Скинуть исходники", f"src_{price}", style="success")],
-        [btn("🎥 Как правильно снимать", f"how_{price}", style="primary")],
+        [btn("🎥 Пример тарифа", f"how_{price}", style="primary")],
         [btn("⬅️ Назад", "menu_order")],
     ])
 
@@ -1986,11 +2073,8 @@ async def cb_how_to_shoot(callback: CallbackQuery, bot: Bot):
         return
     await callback.answer()
     caption = (
-        f"🎥 <b>Как снимать · {esc(price)} ₽</b>\n"
-        "<i>Пример выше 👆</i>\n\n"
-        "<blockquote>▪️ Ракурсы как на примере\n"
-        "▪️ 15 кадров по 4 секунды\n"
-        "▪️ Видео лучше слать файлом — без потери качества</blockquote>"
+        f"🎥 <b>Пример · тариф {esc(price)} ₽</b>\n"
+        "<i>Так выглядит эдит этого тарифа 👆</i>"
     )
     markup = kb([
         [btn("📥 Скинуть исходники", f"src_{price}", style="success")],
@@ -2065,11 +2149,20 @@ def app_lines(app) -> list:
         kind = f"Другой эдит: {app.get('topic') or '—'}"
     else:
         kind = "Эдит про технику"
-    lines = [f"🎯 {kind}", f"📐 {app.get('format')} · {app.get('length')}"]
+    lines = [f"🎯 {kind}"]
+    if app.get("format") or app.get("length"):  # старые заказы
+        lines.append(f"📐 {app.get('format')} · {app.get('length')}")
     if app.get("wishes"):
         lines.append(f"📝 {app['wishes']}")
     if app.get("ref_link"):
         lines.append(f"🔗 {app['ref_link']}")
+    if app.get("promo"):
+        if app.get("discount"):
+            lines.append(
+                f"🎟 Промокод {app['promo']} (−{app['discount']}%) · к оплате {app['pay_amount']} ₽"
+            )
+        else:
+            lines.append(f"🎟 Промокод {app['promo']}")
     return lines
 
 
@@ -2701,7 +2794,14 @@ async def create_order(bot: Bot, user, price, app=None) -> dict:
             "topic_msg_id": None,
             "status_msg_id": None,
         }
+        promo = None
         if app:
+            app = dict(app)
+            promo, _ = promo_check(app.pop("promo", ""), user.id)
+            if promo:
+                order["promo"], order["discount"] = promo["code"], promo["percent"]
+                order["pay_amount"] = discounted(price, promo["percent"])
+                app.update(promo=promo["code"], discount=promo["percent"], pay_amount=order["pay_amount"])
             order["app"] = app
         try:
             await refresh_topic_card(bot, order)
@@ -2717,6 +2817,10 @@ async def create_order(bot: Bot, user, price, app=None) -> dict:
 
         counters["order"] = no
         orders[no] = order
+        if promo:
+            used = promos[promo["code"]]
+            used["used"] = used.get("used", 0) + 1
+            used.setdefault("users", []).append(user.id)
         user_active[user.id] = no
         thread_order[thread_id] = no
         save_state()
@@ -3363,7 +3467,7 @@ async def send_requisites(bot: Bot, order, text: str) -> bool:
     """Отдельное сообщение клиенту с реквизитами и кнопкой «Я оплатил(а)»."""
     user_id = order["user_id"]
     msg = (
-        f"💳 <b>Оплата заказа №{order['no']}</b> · <b>{esc(str(order['price']))} ₽</b>\n\n"
+        f"💳 <b>Оплата заказа №{order['no']}</b> · <b>{esc(str(pay_amount(order)))} ₽</b>\n\n"
         + "\n".join(requisites_lines(text))
         + "\n\n<i>Нажми на номер — он скопируется</i>\n"
         "После перевода нажми кнопку ниже 👇"
@@ -3561,6 +3665,7 @@ async def act_send_upload(bot: Bot, order, dev_id: int):
     if kind == "final":
         note = "📦 <b>Файл отправлен клиенту</b> · чат открыт"
     else:
+        order["preview"] = preview_info(session["messages"])  # его покажет приложение
         # Новое превью — старые реквизиты остались выше, шлём заново под превью
         if old_pay:
             try:

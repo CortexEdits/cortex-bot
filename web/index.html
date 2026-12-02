@@ -356,6 +356,7 @@
       @media (prefers-reduced-motion: reduce) {
         *, *::before, *::after { animation: none !important; transition-duration: .01ms !important; }
       }
+          #subCard.is-warn { outline: 2px solid var(--fg, currentColor); outline-offset: 2px; }
     </style>
   </head>
   <body>
@@ -399,7 +400,6 @@
       <section class="view is-active" id="view-order" aria-label="Заказ">
         <div class="section-head">
           <h1 class="h1">Новый эдит</h1>
-          <button type="button" class="btn btn-sm btn-ghost" id="openQuizBtn">Подобрать тариф</button>
         </div>
 
         <div class="card" id="orderBanner" hidden>
@@ -411,7 +411,7 @@
 
         <button type="button" class="guide-cta" id="orderGuidesBtn">
           <span class="play"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 5l12 7-12 7z" /></svg></span>
-          <span><strong>Как снимать</strong><span class="muted">Видеопримеры перед отправкой исходников</span></span>
+          <span><strong>Примеры тарифов</strong><span class="muted">Посмотри, что получишь за 50, 100 и 150 ₽</span></span>
           <span class="arrow" aria-hidden="true">→</span>
         </button>
 
@@ -454,34 +454,29 @@
             </div>
 
             <div class="card">
-              <span class="field-label">Формат</span>
-              <div class="seg-bar" id="formatSeg">
-                <button type="button" class="seg-btn is-selected" data-format="9:16">Вертикальный 9:16</button>
-                <button type="button" class="seg-btn" data-format="16:9">Горизонтальный 16:9</button>
-              </div>
-              <span class="field-label">Длина</span>
-              <div class="seg-bar" id="lengthSeg">
-                <button type="button" class="seg-btn is-selected" data-length="до 30 сек">До 30 сек</button>
-                <button type="button" class="seg-btn" data-length="30–60 сек">30–60 сек</button>
-                <button type="button" class="seg-btn" data-length="60+ сек">60+ сек</button>
-              </div>
-            </div>
-
-            <div class="card">
               <label class="field-label" for="wishesInput">
                 <span>Пожелания</span><span class="mono" id="wishesCounter">0 / 700</span>
               </label>
               <textarea class="textarea" id="wishesInput" maxlength="700"></textarea>
-              <label class="field-label" for="refLinkInput">Ссылка на музыку или пример (необязательно)</label>
+              <label class="field-label" for="refLinkInput">Ссылка на музыку или пример</label>
+              <p class="muted">Можно отправить видео из TikTok</p>
               <input type="url" class="input" id="refLinkInput" maxlength="300" placeholder="https://..." />
             </div>
           </div>
 
           <div class="order-side">
             <div class="card">
-              <div class="section-head">
-                <h2 class="h2">Промокод и скидки</h2><span class="soon-badge">В скором времени</span>
+              <h2 class="h2">Промокод</h2>
+              <div class="inline-row">
+                <input type="text" class="input mono" id="promoInput" maxlength="20" placeholder="Введи код" autocapitalize="characters" autocomplete="off" />
+                <button type="button" class="btn btn-sm" id="promoBtn">Применить</button>
               </div>
+              <p class="muted" id="promoNote"></p>
+            </div>
+            <div class="card" id="subCard">
+              <h2 class="h2">Подпишись на канал</h2>
+              <p class="muted">Перед заказом подпишись на наш канал: там новости, акции и готовые работы.</p>
+              <button type="button" class="btn btn-sm btn-white" id="subBtn">Открыть канал</button>
             </div>
             <div class="price-box">
               <div>
@@ -492,39 +487,6 @@
             </div>
             <p class="muted">Исходники отправишь следующим шагом в чат с ботом. Оплата — после превью.</p>
           </div>
-        </div>
-      </section>
-
-      <!-- ПОДБОР ТАРИФА -->
-      <section class="view narrow" id="view-quiz" aria-label="Подбор тарифа">
-        <h1 class="h1">Подобрать тариф</h1>
-        <div class="card">
-          <span class="field-label">1. Для чего видео</span>
-          <div class="chip-row" data-quiz-q="goal">
-            <button type="button" class="chip is-selected" data-val="1">Reels / Shorts</button>
-            <button type="button" class="chip" data-val="2">YouTube</button>
-            <button type="button" class="chip" data-val="3">Эдит под трек</button>
-          </div>
-          <span class="field-label">2. Сколько материала</span>
-          <div class="chip-row" data-quiz-q="clips">
-            <button type="button" class="chip is-selected" data-val="1">До 10 клипов</button>
-            <button type="button" class="chip" data-val="2">10–25 клипов</button>
-            <button type="button" class="chip" data-val="3">Больше 25 клипов</button>
-          </div>
-          <span class="field-label">3. Насколько сложный эдит</span>
-          <div class="chip-row" data-quiz-q="fx">
-            <button type="button" class="chip is-selected" data-val="1">Простой</button>
-            <button type="button" class="chip" data-val="2">Средний</button>
-            <button type="button" class="chip" data-val="3">Сложный</button>
-          </div>
-        </div>
-        <div class="card">
-          <div class="section-head">
-            <span class="muted">Подойдёт тариф</span>
-            <span class="price-big" id="quizResultPrice">50 ₽</span>
-          </div>
-          <p class="muted" id="quizResultText">База</p>
-          <button type="button" class="btn btn-white" id="applyQuizBtn">Выбрать этот тариф</button>
         </div>
       </section>
 
@@ -555,22 +517,16 @@
       <!-- 4. ЕЩЁ -->
       <section class="view narrow" id="view-more" aria-label="Ещё">
         <h1 class="h1">Ещё</h1>
-        <button type="button" class="list-btn" id="openGuidesBtn"><span>Как снимать</span><span class="muted">Видеопримеры →</span></button>
+        <button type="button" class="list-btn" id="openGuidesBtn"><span>Примеры тарифов</span><span class="muted">Видео →</span></button>
         <button type="button" class="list-btn" id="openNewsBtn"><span>Новости и акции</span><span class="muted" id="newsCountLabel">0 →</span></button>
         <button type="button" class="list-btn" id="openChannelBtn"><span>Канал CortexEdits</span><span class="muted">Открыть →</span></button>
         <button type="button" class="list-btn" id="openSupportBtn"><span>Поддержка</span><span class="muted">Написать →</span></button>
       </section>
 
       <!-- КАК СНИМАТЬ -->
-      <section class="view" id="view-guides" aria-label="Как снимать">
-        <h1 class="h1">Как снимать</h1>
-        <div class="card">
-          <ul class="tips">
-            <li>Ракурсы — как на примере</li>
-            <li>15 кадров по 4 секунды</li>
-            <li>Видео лучше слать файлом — без потери качества</li>
-          </ul>
-        </div>
+      <section class="view" id="view-guides" aria-label="Примеры тарифов">
+        <h1 class="h1">Примеры тарифов</h1>
+        <p class="muted">Так выглядят эдиты каждого тарифа. Выбери понравившийся и закажи.</p>
         <div id="guidesList" class="list-grid"></div>
       </section>
 
@@ -724,6 +680,18 @@
             <p class="muted mono" id="devsListText"></p>
           </div>
           <div class="card">
+            <h2 class="h2">Промокоды</h2>
+            <div class="inline-row">
+              <input type="text" class="input mono" id="promoCodeInput" maxlength="20" placeholder="Код (пусто — случайный)" autocapitalize="characters" />
+              <input type="number" class="input mono" id="promoPercentInput" min="1" max="90" placeholder="Скидка %" />
+            </div>
+            <div class="inline-row">
+              <input type="number" class="input mono" id="promoLimitInput" min="0" placeholder="Сколько раз (0 — без лимита)" />
+              <button type="button" class="btn btn-sm" id="addPromoBtn">Создать</button>
+            </div>
+            <div id="adminPromoList" class="stack"></div>
+          </div>
+          <div class="card">
             <h2 class="h2">Новости и акции</h2>
             <input type="text" class="input" id="newsTitleInput" maxlength="100" placeholder="Заголовок" />
             <textarea class="textarea" id="newsBodyInput" maxlength="600" placeholder="Текст новости"></textarea>
@@ -825,6 +793,7 @@
           wishes: '',
           refLink: '',
           orders: [],
+          promo: null,
           draft: null,
           news: [],
           guides: [],
@@ -860,6 +829,8 @@
         var wishesInput = document.getElementById('wishesInput');
         var wishesCounter = document.getElementById('wishesCounter');
         var refLinkInput = document.getElementById('refLinkInput');
+        var promoInput = document.getElementById('promoInput');
+        var promoInput = document.getElementById('promoInput');
         var finalPriceEl = document.getElementById('finalPrice');
         var fallbackCta = document.getElementById('fallbackCta');
         var fallbackBackBtn = document.getElementById('fallbackBackBtn');
@@ -920,16 +891,47 @@
             throw new Error('Нет связи с ботом. Открой приложение кнопкой в боте');
           }
           if (!res.ok || !data || data.ok === false) {
-            throw new Error((data && data.error) || 'Не удалось выполнить запрос');
+            var apiErr = new Error((data && data.error) || 'Не удалось выполнить запрос');
+            apiErr.data = data;
+            throw apiErr;
           }
           return data;
         }
 
+        function promoPrice() {
+          var base = parseInt(state.tariff, 10) || 0;
+          if (!state.promo) return base;
+          return Math.max(1, Math.floor((base * (100 - state.promo.percent) + 50) / 100));
+        }
+
+        async function applyPromo() {
+          var code = promoInput.value.trim().toUpperCase();
+          var note = document.getElementById('promoNote');
+          if (!code) {
+            state.promo = null;
+            note.textContent = '';
+            return updatePriceUI();
+          }
+          try {
+            var res = await api('/api/promo/check', {
+              method: 'POST',
+              body: JSON.stringify({ code: code, tariff: state.tariff }),
+            });
+            state.promo = { code: res.code, percent: res.percent };
+            note.textContent = 'Скидка ' + res.percent + '% применена';
+            haptic('success');
+          } catch (err) {
+            state.promo = null;
+            note.textContent = err.message;
+          }
+          updatePriceUI();
+        }
+
         function updatePriceUI() {
-          finalPriceEl.textContent = state.tariff + ' ₽';
+          finalPriceEl.textContent = promoPrice() + ' ₽';
           var type = state.editType === 'other' ? state.topic || 'Другой эдит' : 'Про технику';
           document.getElementById('orderSummary').textContent =
-            TARIFF_NAMES[state.tariff] + ' · ' + type + ' · ' + state.format;
+            TARIFF_NAMES[state.tariff] + ' · ' + type + (state.promo ? ' · промокод −' + state.promo.percent + '%' : '');
         }
 
         function draftData() {
@@ -1235,6 +1237,60 @@
           return box;
         }
 
+        var previewCache = {};
+
+        function previewBox(order) {
+          var box = createEl('div', 'card-soft');
+          box.appendChild(createEl('div', 'muted', 'Превью'));
+          var holder = createEl('div', 'muted', 'Загружаю превью…');
+          box.appendChild(holder);
+          function show(objectUrl) {
+            var el;
+            if (order.preview_kind === 'video') {
+              el = document.createElement('video');
+              el.className = 'video-frame';
+              el.controls = true;
+              el.playsInline = true;
+              el.setAttribute('playsinline', '');
+            } else {
+              el = document.createElement('img');
+              el.alt = 'Превью';
+              el.style.maxWidth = '100%';
+            }
+            el.src = objectUrl;
+            holder.replaceWith(el);
+          }
+          if (previewCache[order.preview_url]) {
+            show(previewCache[order.preview_url]);
+            return box;
+          }
+          fetch(order.preview_url, {
+            headers: { Authorization: 'tma ' + (tg && tg.initData ? tg.initData : '') },
+          })
+            .then(function (r) {
+              if (!r.ok) throw new Error('bad');
+              return r.blob();
+            })
+            .then(function (blob) {
+              previewCache[order.preview_url] = URL.createObjectURL(blob);
+              show(previewCache[order.preview_url]);
+            })
+            .catch(function () {
+              holder.textContent = 'Не удалось загрузить превью — оно есть в чате с ботом.';
+            });
+          return box;
+        }
+
+        async function contactExecutor(id) {
+          try {
+            await api('/api/orders/' + encodeURIComponent(id) + '/contact', { method: 'POST' });
+            haptic('light');
+            openChat();
+          } catch (err) {
+            showToast(err.message, true);
+          }
+        }
+
         function renderOrders() {
           var list = document.getElementById('ordersList');
           list.textContent = '';
@@ -1274,6 +1330,8 @@
             if (order.wishes) {
               card.appendChild(createEl('div', 'card-soft muted', order.wishes));
             }
+
+            if (order.preview_url) card.appendChild(previewBox(order));
 
             if (order.requisites && order.requisites.length) {
               card.appendChild(requisitesBox(order.requisites));
@@ -1332,8 +1390,10 @@
               actions.appendChild(cancelBtn);
             }
 
-            if (order.is_active) {
-              actions.appendChild(button('btn btn-sm', 'Открыть чат', openChat));
+            if (order.can_contact) {
+              actions.appendChild(button('btn btn-sm', 'Написать исполнителю', function () {
+                contactExecutor(order.id);
+              }));
             }
 
             if (order.is_completed) {
@@ -1806,6 +1866,26 @@
             newsBox.appendChild(row);
           });
 
+          var promoBox = document.getElementById('adminPromoList');
+          promoBox.textContent = '';
+          (admin.promos || []).forEach(function (pr) {
+            var row = createEl('div', 'card-soft section-head');
+            row.appendChild(createEl('span', 'mono', pr.code + ' · −' + pr.percent + '% · ' + pr.used + (pr.max_uses ? ' / ' + pr.max_uses : '') + ' исп.'));
+            var del = createEl('button', 'btn btn-sm btn-ghost', 'Удалить');
+            del.type = 'button';
+            del.addEventListener('click', async function () {
+              try {
+                await api('/api/admin/promos/' + encodeURIComponent(pr.code), { method: 'DELETE' });
+                showToast('Промокод удалён');
+                loadAdmin();
+              } catch (err) {
+                showToast(err.message, true);
+              }
+            });
+            row.appendChild(del);
+            promoBox.appendChild(row);
+          });
+
           document.getElementById('devsListText').textContent = (admin.devs || []).join('\n');
           document.getElementById('devsListText').style.whiteSpace = 'pre-line';
           document.getElementById('bansListText').textContent = (admin.banned || []).length
@@ -1924,8 +2004,7 @@
                 tariff: state.tariff,
                 edit_type: state.editType,
                 topic: state.editType === 'other' ? state.topic : '',
-                format: state.format,
-                length: state.length,
+                promo: state.promo ? state.promo.code : '',
                 wishes: wishes,
                 ref_link: ref,
               }),
@@ -1934,6 +2013,9 @@
             clearDraftCloud();
             state.wishes = '';
             state.refLink = '';
+            state.promo = null;
+            promoInput.value = '';
+            document.getElementById('promoNote').textContent = '';
             syncOrderFormUI();
             showToast(res.message || 'Готово! Скидывай исходники в боте');
             if (tg && typeof tg.close === 'function' && hasTgNative) {
@@ -1943,6 +2025,13 @@
               switchScreen('orders');
             }
           } catch (err) {
+            if (err.data && err.data.need_subscribe) {
+              if (err.data.channel_url) state.channelUrl = err.data.channel_url;
+              var subCard = document.getElementById('subCard');
+              subCard.classList.add('is-warn');
+              subCard.scrollIntoView({ behavior: 'smooth', block: 'center' });
+              haptic('error');
+            }
             showToast(err.message, true);
           } finally {
             state.submitting = false;
@@ -1991,38 +2080,6 @@
         refLinkInput.addEventListener('input', function () {
           state.refLink = cleanControlChars(refLinkInput.value, 300);
           saveDraftCloud();
-        });
-
-        var quizState = { goal: 1, clips: 1, fx: 1 };
-        function updateQuizResult() {
-          var score = quizState.goal + quizState.clips + quizState.fx;
-          var t = score <= 4 ? '50' : score <= 6 ? '100' : '150';
-          document.getElementById('quizResultPrice').textContent = t + ' ₽';
-          document.getElementById('quizResultText').textContent = 'Тариф «' + TARIFF_NAMES[t] + '»';
-          document.getElementById('applyQuizBtn').setAttribute('data-rec', t);
-        }
-        document.querySelectorAll('[data-quiz-q] .chip').forEach(function (btn) {
-          btn.addEventListener('click', function () {
-            var group = btn.parentElement.getAttribute('data-quiz-q');
-            quizState[group] = parseInt(btn.getAttribute('data-val'), 10) || 1;
-            btn.parentElement.querySelectorAll('.chip').forEach(function (c) {
-              c.classList.toggle('is-selected', c === btn);
-            });
-            haptic('light');
-            updateQuizResult();
-          });
-        });
-        document.getElementById('openQuizBtn').addEventListener('click', function () {
-          haptic('light');
-          updateQuizResult();
-          switchScreen('order', 'quiz');
-        });
-        document.getElementById('applyQuizBtn').addEventListener('click', function () {
-          state.tariff = this.getAttribute('data-rec') || '100';
-          haptic('success');
-          syncOrderFormUI();
-          saveDraftCloud();
-          switchScreen('order');
         });
 
         adminNavBtn.addEventListener('click', function () {
@@ -2182,6 +2239,26 @@
           handleBan('unban');
         });
 
+        document.getElementById('addPromoBtn').addEventListener('click', async function () {
+          try {
+            var res = await api('/api/admin/promos', {
+              method: 'POST',
+              body: JSON.stringify({
+                code: document.getElementById('promoCodeInput').value.trim(),
+                percent: document.getElementById('promoPercentInput').value,
+                max_uses: document.getElementById('promoLimitInput').value || 0,
+              }),
+            });
+            document.getElementById('promoCodeInput').value = '';
+            document.getElementById('promoPercentInput').value = '';
+            document.getElementById('promoLimitInput').value = '';
+            showToast('Промокод ' + res.code + ' создан');
+            loadAdmin();
+          } catch (err) {
+            showToast(err.message, true);
+          }
+        });
+
         document.getElementById('addNewsBtn').addEventListener('click', async function () {
           try {
             await api('/api/admin/news', {
@@ -2302,7 +2379,22 @@
         syncOrderFormUI();
         updateViewport();
         syncTelegramBars();
-        loadBootstrap();
+        document.getElementById('promoBtn').addEventListener('click', applyPromo);
+        promoInput.addEventListener('keydown', function (e) {
+          if (e.key === 'Enter') applyPromo();
+        });
+        document.getElementById('subBtn').addEventListener('click', function () {
+          openLink(state.channelUrl);
+        });
+        loadBootstrap().then(function () {
+          var go = new URLSearchParams(location.search).get('go');
+          if (go === 'orders') switchScreen('orders');
+          else if (go === 'req' && state.role !== 'client') {
+            switchScreen('team');
+            var reqBtn = document.querySelector('#teamSubNav [data-teamtab="reqs"]');
+            if (reqBtn) reqBtn.click();
+          }
+        });
         loadOrders();
         if (document.fonts && document.fonts.ready) document.fonts.ready.then(updateNavIndicator);
       })();

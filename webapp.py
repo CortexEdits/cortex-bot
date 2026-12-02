@@ -7,9 +7,11 @@
 import hashlib
 import hmac
 import html
+import io
 import json
 import logging
 import os
+import random
 import re
 import time
 from collections import deque
@@ -33,6 +35,7 @@ GUIDE_TARIFFS = ("50", "100", "150")
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 # цветные значки из текстов бота (звёзды ★☆ в отзывах оставляем)
 _EMOJI_RE = re.compile("[\U0001F000-\U0001FAFF\u2300-\u23ff\u2600-\u2604\u2607-\u27bf\u2b00-\u2bff\ufe0f\u20e3]")
+MAX_PREVIEW_SIZE = 20 * 1024 * 1024  # больше бот скачать у Telegram не может
 MAX_MESSAGE_LEN = 2000  # сообщение клиенту из приложения
 SECURITY_HEADERS = {
     "X-Content-Type-Options": "nosniff",
@@ -148,6 +151,16 @@ def create_app(core, bot) -> web.Application:
             raise ApiError("Только для админа", 403)
         return user
 
+    async def need_subscription(user):
+        """Если клиент не подписан на канал — ответ с просьбой подписаться."""
+        if await core.is_subscribed(bot, user.id):
+            return None
+        return web.json_response(
+            {"ok": False, "need_subscribe": True, "channel_url": core.CHANNEL_URL,
+             "error": "Подпишись на наш канал, потом отправь заказ"},
+            status=403, headers={"Cache-Control": "no-store"},
+        )
+
     async def body(request) -> dict:
         try:
             data = await request.json()
@@ -251,27 +264,38 @@ def create_app(core, bot) -> web.Application:
             requisites = requisites_items(order.get("pay_text"))
         hint = ""
         if active and stage == 1:
-            hint = "Ждём, пока исполнитель возьмёт заказ. Уточнения можно писать в чат с ботом."
+            hint = "Ждём, пока исполнитель возьмёт заказ. Уточнения — кнопка «Написать исполнителю»."
         elif active and stage == 2:
             hint = "Делаем эдит. Вопросы и уточнения — в чат с ботом."
         elif claimed:
             hint = "Ты отметил(а) оплату — исполнитель проверяет перевод."
         elif active and stage == 3:
             hint = (
-                "Посмотри превью в чате с ботом. Нравится — оплати по реквизитам ниже."
+                "Посмотри превью ниже. Нравится — оплати по реквизитам и нажми «Я оплатил(а)»."
                 if order.get("pay_msg_id")
-                else "Посмотри превью в чате с ботом и запроси реквизиты."
+                else "Посмотри превью ниже и запроси реквизиты."
             )
         elif active and stage == 4:
             hint = "Оплата получена. Готовим файл."
         elif active and stage == 5:
             hint = "Файл в чате с ботом. Нужны правки — напиши туда."
         meta = [x for x in (app.get("topic") or ("Про технику" if app else ""),
-                            app.get("format"), app.get("length")) if x]
+                            app.get("format"), app.get("length"),
+                            f"промокод {order['promo']} −{order['discount']}%"
+                            if order.get("promo") else "") if x]
+        info = order.get("preview")
+        show_preview = bool(info) and stage >= 3 and info.get("size", 0) <= MAX_PREVIEW_SIZE
         return {
             "id": order["no"],
             "price": order["price"],
-            "pay_amount": order["price"],
+            "pay_amount": core.pay_amount(order),
+            "preview_url": (
+                f"/api/orders/{order['no']}/preview?v="
+                + hashlib.md5(info["file_id"].encode()).hexdigest()[:8]
+                if show_preview else ""
+            ),
+            "preview_kind": info.get("kind", "") if show_preview else "",
+            "can_contact": active,
             "meta_line": " · ".join(meta),
             "status_label": label,
             "step_index": step,
@@ -311,6 +335,9 @@ def create_app(core, bot) -> web.Application:
             return ok(message="Заявка отменена")
         if action != "submit":
             raise ApiError("Неизвестное действие")
+        blocked = await need_subscription(user)
+        if blocked:
+            return blocked
         draft, error = core.take_draft(user.id)
         if error:
             raise ApiError(error, 409)
@@ -342,13 +369,16 @@ def create_app(core, bot) -> web.Application:
         wishes = clean(data.get("wishes"), 700)
         if topic == "Своя идея" and not wishes:
             raise ApiError("Опиши свою идею в пожеланиях")
-        video_format = data.get("format")
-        length = data.get("length")
-        if video_format not in FORMATS or length not in LENGTHS:
-            raise ApiError("Выбери формат и длину")
+        promo, promo_error = core.promo_check(data.get("promo"), user.id)
+        if promo_error:
+            raise ApiError(promo_error)
         link = clean(data.get("ref_link"), 300)
         if link and not re.match(r"^https?://\S+$", link, re.IGNORECASE):
             raise ApiError("Проверь ссылку — она должна начинаться с https://")
+
+        blocked = await need_subscription(user)
+        if blocked:
+            return blocked
 
         key = (user.id, clean(data.get("idempotency_key"), 64))
         now = time.monotonic()
@@ -361,8 +391,8 @@ def create_app(core, bot) -> web.Application:
             raise ApiError("Подожди пару секунд и попробуй ещё раз", 429)
 
         brief = {
-            "edit_type": edit_type, "topic": topic, "format": video_format,
-            "length": length, "wishes": wishes, "ref_link": link,
+            "edit_type": edit_type, "topic": topic, "wishes": wishes, "ref_link": link,
+            "promo": promo["code"] if promo else "",
         }
         try:
             await core.start_app_draft(bot, user.id, tariff, brief)
@@ -372,6 +402,64 @@ def create_app(core, bot) -> web.Application:
         if key[1]:
             seen_keys[key] = now
         return ok(message=done_message)
+
+    async def promo_check(request):
+        user = auth(request)
+        data = await body(request)
+        tariff = str(data.get("tariff", ""))
+        if not core.valid_price(tariff):
+            raise ApiError("Выбери тариф")
+        promo, error = core.promo_check(data.get("code"), user.id)
+        if error:
+            raise ApiError(error)
+        if not promo:
+            raise ApiError("Введи промокод")
+        return ok(
+            code=promo["code"], percent=promo["percent"],
+            price=core.discounted(tariff, promo["percent"]),
+        )
+
+    async def contact(request):
+        """Клиент жмёт «Написать исполнителю»: бот зовёт его писать в чат, дальше всё как обычно."""
+        user = auth(request)
+        order = get_order(request)
+        if order["user_id"] != user.id or order["status"] != "active":
+            raise ApiError("Заказ не найден", 404)
+        if core.ping_allowed("app_contact", order["no"], 20):
+            await bot.send_message(
+                user.id,
+                f"✍️ <b>Чат по заказу №{order['no']}</b>\n"
+                "Напиши сюда сообщение — оно сразу уйдёт исполнителю, ответ придёт тоже сюда.",
+                parse_mode="HTML",
+            )
+        return ok()
+
+    async def preview(request):
+        """Превью, которое исполнитель отправил клиенту: бот скачивает его у Telegram."""
+        user = auth(request)
+        order = get_order(request)
+        mine = order["user_id"] == user.id
+        if not mine and not (core.is_staff(user) and can_view(order, user)):
+            raise ApiError("Превью не найдено", 404)
+        info = order.get("preview")
+        if not info:
+            raise ApiError("Превью не найдено", 404)
+        if info.get("size", 0) > MAX_PREVIEW_SIZE:
+            raise ApiError("Превью слишком большое — оно в чате с ботом", 413)
+        try:
+            tg_file = await bot.get_file(info["file_id"])
+            buffer = io.BytesIO()
+            await bot.download_file(tg_file.file_path, destination=buffer)
+        except Exception:
+            logging.exception("Не удалось скачать превью заказа №%s", order["no"])
+            raise ApiError("Не получилось загрузить превью — оно есть в чате с ботом", 502) from None
+        mime = info.get("mime") or ""
+        if not mime.startswith(("video/", "image/")) or mime == "image/svg+xml":
+            raise ApiError("Это превью можно открыть только в чате с ботом", 415)
+        return web.Response(
+            body=buffer.getvalue(), content_type=mime,
+            headers={"Cache-Control": "private, max-age=600"},
+        )
 
     async def order_action(request):
         user = auth(request)
@@ -505,7 +593,7 @@ def create_app(core, bot) -> web.Application:
             elif stage == 3:
                 actions.append(item(
                     "paid", "Оплата получена", "primary",
-                    f"Проверил(а) поступление {order['price']} ₽? Отменить это действие нельзя.",
+                    f"Проверил(а) поступление {core.pay_amount(order)} ₽? Отменить это действие нельзя.",
                 ))
                 if order.get("paid_claim"):
                     actions.append(item(
@@ -827,6 +915,42 @@ def create_app(core, bot) -> web.Application:
             "orders_total": len(allo),
         }
 
+    def promo_list() -> list:
+        return [
+            {"code": code, "percent": p.get("percent", 0), "used": p.get("used", 0),
+             "max_uses": p.get("max_uses", 0)}
+            for code, p in sorted(core.promos.items())
+        ]
+
+    async def promo_add(request):
+        admin(request)
+        data = await body(request)
+        code = clean(data.get("code"), 20).upper()
+        if not code:
+            alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+            code = "".join(random.choice(alphabet) for _ in range(6))
+        if not core.PROMO_RE.match(code):
+            raise ApiError("Код: 3–20 символов, только латиница, цифры, - и _")
+        if code in core.promos:
+            raise ApiError("Такой промокод уже есть", 409)
+        percent = to_int(data.get("percent"), "процент скидки")
+        if not 1 <= percent <= 90:
+            raise ApiError("Скидка от 1 до 90 процентов")
+        max_uses = to_int(data.get("max_uses") or 0, "лимит")
+        if not 0 <= max_uses <= 100000:
+            raise ApiError("Лимит использований: от 0 (без лимита) до 100000")
+        if len(core.promos) >= 200:
+            raise ApiError("Слишком много промокодов — удали ненужные", 409)
+        core.promos[code] = {"percent": percent, "max_uses": max_uses, "used": 0, "users": []}
+        core.save_state()
+        return ok(code=code)
+
+    async def promo_delete(request):
+        admin(request)
+        core.promos.pop(request.match_info["code"].upper(), None)
+        core.save_state()
+        return ok()
+
     async def report(request):
         admin(request)
         devs = []
@@ -837,6 +961,7 @@ def create_app(core, bot) -> web.Application:
             report=report_tables(),
             accepting_orders=core.accepting_orders(),
             devs=devs,
+            promos=promo_list(),
             banned=sorted(core.banned),
         )
 
@@ -956,6 +1081,9 @@ def create_app(core, bot) -> web.Application:
     app.router.add_post("/api/draft", draft_action)
     app.router.add_post("/api/orders/{no}/action", order_action)
     app.router.add_post("/api/orders/{no}/review", review)
+    app.router.add_post("/api/orders/{no}/contact", contact)
+    app.router.add_get("/api/orders/{no}/preview", preview)
+    app.router.add_post("/api/promo/check", promo_check)
     app.router.add_get("/api/team/overview", overview)
     app.router.add_get("/api/team/orders/{no}", order_detail)
     app.router.add_post("/api/team/orders/{no}/action", team_action)
@@ -967,6 +1095,8 @@ def create_app(core, bot) -> web.Application:
     app.router.add_post("/api/admin/unban", unban)
     app.router.add_post("/api/admin/devs/add", dev_add)
     app.router.add_post("/api/admin/devs/remove", dev_remove)
+    app.router.add_post("/api/admin/promos", promo_add)
+    app.router.add_delete("/api/admin/promos/{code}", promo_delete)
     app.router.add_post("/api/admin/news", news_add)
     app.router.add_delete("/api/admin/news/{id}", news_delete)
     app.router.add_post("/api/admin/broadcast", broadcast)
