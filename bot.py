@@ -108,12 +108,13 @@ P_SEND = "✅ Отправить клиенту"
 P_CANCEL = "✖ Отменить загрузку"
 P_XFER = "🔁 Передать"
 P_INFO = "ℹ️ О заказе"
+P_APP = "📱 Приложение"
 P_CLOSE = "❌ Закрыть заказ"
 P_DONE = "✅ Завершить заказ"
 P_FINAL2 = "📦 Отправить ещё файл"
 P_REQCHK = "💳 Проверить реквизиты"
 PANEL_LABELS = {
-    P_PREVIEW, P_PREVIEW2, P_PAID, P_FINAL, P_SEND, P_CANCEL, P_XFER, P_INFO, P_CLOSE,
+    P_PREVIEW, P_PREVIEW2, P_PAID, P_FINAL, P_SEND, P_CANCEL, P_XFER, P_INFO, P_APP, P_CLOSE,
     P_DONE, P_FINAL2, P_REQCHK,
 }
 
@@ -799,13 +800,28 @@ def order_app_btn(style="primary"):
     return btn("🎬 Заказать эдит", "menu_order", style=style)
 
 
-def card_kb(order):
-    """Кнопка под карточкой заказа в рабочей теме: открыть заказ в приложении.
-    В группах кнопки web_app запрещены, поэтому ссылка ведёт в бота, а он открывает приложение."""
+MINIAPP_SHORT = os.getenv("MINIAPP_SHORT", "").strip().strip("/")  # короткое имя из BotFather /newapp
+MINIAPP_DIRECT = os.getenv("MINIAPP_DIRECT", "1") != "0"  # 0 — открывать через чат с ботом
+
+
+def job_link(order):
+    """Ссылка, которая открывает заказ в приложении сразу, без захода в бота."""
     username = bot_info.get("username")
     if not (WEBAPP_URL and username) or order["status"] != "active":
         return None
-    return kb([[btn("📱 Открыть в приложении", url=f"https://t.me/{username}?start=job_{order['no']}")]])
+    if not MINIAPP_DIRECT:
+        return f"https://t.me/{username}?start=job_{order['no']}"
+    base = f"https://t.me/{username}/{MINIAPP_SHORT}" if MINIAPP_SHORT else f"https://t.me/{username}"
+    return f"{base}?startapp=job_{order['no']}"
+
+
+def card_kb(order):
+    """Кнопка под карточкой заказа в рабочей теме: открыть заказ в приложении.
+    В группах кнопки web_app запрещены, поэтому ссылка ведёт в бота, а он открывает приложение."""
+    link = job_link(order)
+    if not link:
+        return None
+    return kb([[btn("📱 Открыть в приложении", url=link)]])
 
 
 def pay_amount(order):
@@ -989,6 +1005,7 @@ def orders_screen(user_id: int):
             o
             for o in orders.values()
             if o["user_id"] == user_id and o["status"] != "active"
+            and not o.get("hidden_client")
         ),
         key=lambda o: o["created"],
         reverse=True,
@@ -2653,8 +2670,10 @@ def panel_rows(order, upload=None):
         rows = [[(P_FINAL, "success")]]
     else:
         rows = [[(P_DONE, "success")], [(P_FINAL2, None)]]
+    rows.append([(P_APP, "primary")] if WEBAPP_URL else [])
     rows.append([(P_XFER, None), (P_INFO, None)])
     rows.append([(P_CLOSE, "danger")])
+    rows = [r for r in rows if r]
     return rows
 
 
@@ -3985,6 +4004,12 @@ async def handle_panel_label(message: Message, bot: Bot, order, label: str) -> b
             await temp_notice(
                 bot, thread_id, build_topic_text(order) + "\n\n" + next_step_text(order), ttl=25
             )
+        elif label == P_APP:
+            markup = card_kb(order)
+            if markup:
+                await temp_notice(bot, thread_id, f"🖤 <b>Заказ №{no}</b>", markup=markup, ttl=60)
+            else:
+                err = "Приложение недоступно"
         elif label == P_XFER:
             if order["dev_id"] is None or not can_transfer(order, dev_id):
                 err = MSG_OTHER_DEV

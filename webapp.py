@@ -107,6 +107,7 @@ def to_int(value, name: str = "число") -> int:
 
 def create_app(core, bot) -> web.Application:
     hits = {}  # {user_id: deque} — защита от спама запросами
+    avatar_cache = {}  # {user_id: (когда, байты фото или None)}
     seen_keys = {}  # {(user_id, ключ): время} — защита от двойной отправки заявки
 
     def ok(**data):
@@ -120,13 +121,15 @@ def create_app(core, bot) -> web.Application:
 
     # ---------- проверки доступа ----------
 
-    def auth(request) -> TgUser:
+    def auth(request, limited: bool = True) -> TgUser:
         header = request.headers.get("Authorization", "")
         user = check_init_data(header[4:], core.TOKEN) if header.startswith("tma ") else None
         if user is None:
             raise ApiError("Открой приложение заново через бота (кнопка «Открыть приложение»)", 401)
         if user.id in core.banned and not core.is_dev_id(user.id):
             raise ApiError("Доступ закрыт", 403)
+        if not limited:
+            return user
         now = time.monotonic()
         if len(hits) > 5000:
             for uid in [u for u, q in hits.items() if not q or now - q[-1] > API_LIMIT[1]]:
@@ -317,7 +320,8 @@ def create_app(core, bot) -> web.Application:
     async def my_orders(request):
         user = auth(request)
         mine = sorted(
-            (o for o in core.orders.values() if o["user_id"] == user.id),
+            (o for o in core.orders.values()
+             if o["user_id"] == user.id and not o.get("hidden_client")),
             key=lambda o: o["no"], reverse=True,
         )[: core.MAX_HISTORY + 1]
         return ok(
@@ -505,13 +509,100 @@ def create_app(core, bot) -> web.Application:
         if not 1 <= stars <= 5:
             raise ApiError("Выбери от 1 до 5 звёзд")
         comment = clean(data.get("comment"), 300)
-        order["review"] = {"stars": stars, "comment": comment}
+        order["review"] = {
+            "stars": stars, "comment": comment, "ts": core.now_ts(),
+            "name": clean(user.full_name, 40) or "Клиент",
+        }
         core.save_state()
         text = f"отзыв: {'★' * stars}{'☆' * (5 - stars)}"
         if comment:
             text += f" — {core.esc(comment)}"
         await core.log_history(bot, order, text)
         return ok()
+
+    async def clear_my_history(request):
+        """Клиент убирает у себя завершённые и отменённые заказы (отзывы остаются)."""
+        user = auth(request)
+        count = 0
+        for o in core.orders.values():
+            if o["user_id"] == user.id and o["status"] != "active" and not o.get("hidden_client"):
+                o["hidden_client"] = True
+                count += 1
+        if count:
+            core.save_state()
+        return ok(message="История очищена" if count else "Очищать пока нечего", count=count)
+
+    # ---------- отзывы ----------
+
+    def shown_reviews() -> list:
+        found = [o for o in core.orders.values()
+                 if o.get("review") and not o["review"].get("hidden")]
+        found.sort(key=lambda o: o["review"].get("ts") or o.get("updated", 0), reverse=True)
+        return found
+
+    async def reviews_list(request):
+        user = auth(request)
+        offset = max(0, to_int(request.query.get("offset", 0), "сдвиг"))
+        found = shown_reviews()
+        is_adm = core.is_admin(user)
+        items = []
+        for o in found[offset: offset + 20]:
+            r = o["review"]
+            items.append({
+                "id": o["no"],
+                "name": clean(r.get("name") or o.get("client_name") or "Клиент", 40),
+                "stars": int(r.get("stars", 5)),
+                "comment": r.get("comment", ""),
+                "date": core.fmt_ts(r.get("ts") or o.get("updated")).split(",")[0].split(" ")[0],
+                "mine": o["user_id"] == user.id,
+                "can_hide": is_adm,
+            })
+        total = len(found)
+        avg = round(sum(int(o["review"].get("stars", 5)) for o in found) / total, 1) if total else 0
+        return ok(items=items, total=total, avg=avg, more=offset + 20 < total)
+
+    async def review_avatar(request):
+        """Фото профиля автора отзыва: бот берёт его у Telegram (если человек его не скрыл)."""
+        auth(request, limited=False)
+        order = get_order(request)
+        rv = order.get("review")
+        if not rv or rv.get("hidden"):
+            raise ApiError("Нет фото", 404)
+        uid = order["user_id"]
+        cached = avatar_cache.get(uid)
+        if cached and time.monotonic() - cached[0] < 6 * 3600:
+            data = cached[1]
+        else:
+            data = None
+            try:
+                photos = await bot.get_user_profile_photos(uid, limit=1)
+                if photos.total_count and photos.photos:
+                    sizes = photos.photos[0]
+                    pick = sizes[min(1, len(sizes) - 1)]
+                    tg_file = await bot.get_file(pick.file_id)
+                    buffer = io.BytesIO()
+                    await bot.download_file(tg_file.file_path, destination=buffer)
+                    data = buffer.getvalue()
+            except Exception:
+                logging.warning("Не удалось получить фото для отзыва №%s", order["no"])
+            if len(avatar_cache) > 500:
+                avatar_cache.clear()
+            avatar_cache[uid] = (time.monotonic(), data)
+        if not data:
+            raise ApiError("Нет фото", 404)
+        return web.Response(
+            body=data, content_type="image/jpeg",
+            headers={"Cache-Control": "private, max-age=3600"},
+        )
+
+    async def review_hide(request):
+        admin(request)
+        order = get_order(request)
+        if not order.get("review"):
+            raise ApiError("Отзыв не найден", 404)
+        order["review"]["hidden"] = True
+        core.save_state()
+        return ok(message="Отзыв скрыт")
 
     # ---------- команда ----------
 
@@ -550,9 +641,11 @@ def create_app(core, bot) -> web.Application:
         return found
 
     def team_order(order, user) -> dict:
-        free = order.get("dev_id") is None
+        free = order["status"] == "active" and order.get("dev_id") is None
         visible = can_view(order, user)
-        who = "свободен" if free else (order.get("dev_name") or str(order["dev_id"]))
+        who = "свободен" if free else (
+            (order.get("dev_name") or str(order["dev_id"])) if order.get("dev_id") else "—"
+        )
         return {
             "id": order["no"],
             "client_label": client_label(order),
@@ -803,7 +896,15 @@ def create_app(core, bot) -> web.Application:
         )
         free = [o for o in active if o.get("dev_id") is None]
         mine = [o for o in active if o.get("dev_id") == user.id]
-        if mode == "mine":
+        history = sorted(
+            (o for o in core.orders.values()
+             if o["status"] != "active" and not o.get("hidden_staff")
+             and (o.get("dev_id") == user.id or is_boss(user))),
+            key=lambda o: o["no"], reverse=True,
+        )
+        if mode == "history":
+            shown = history
+        elif mode == "mine":
             shown = mine
         elif mode == "all" and is_boss(user):
             shown = active
@@ -815,11 +916,26 @@ def create_app(core, bot) -> web.Application:
             "requisites": saved,
             "requisites_preview": requisites_preview(saved),
             "stats": stats_for(user),
-            "counts": {"free": len(free), "mine": len(mine), "all": len(active)},
+            "counts": {"free": len(free), "mine": len(mine), "all": len(active),
+                       "history": len(history)},
             "can_all": is_boss(user),
             "attention": sum(1 for o in mine if badges(o, user)),
         }
         return ok(**data)
+
+    async def clear_team_history(request):
+        """Команда убирает завершённые заказы из своей истории. Статистика и CSV не меняются."""
+        user = staff(request)
+        count = 0
+        for o in core.orders.values():
+            if o["status"] == "active" or o.get("hidden_staff"):
+                continue
+            if o.get("dev_id") == user.id or is_boss(user):
+                o["hidden_staff"] = True
+                count += 1
+        if count:
+            core.save_state()
+        return ok(message="История очищена" if count else "Очищать пока нечего", count=count)
 
     async def save_requisites(request):
         user = staff(request)
@@ -880,7 +996,8 @@ def create_app(core, bot) -> web.Application:
         ]
 
         rows = []
-        for o in sorted(allo, key=lambda o: o["no"], reverse=True)[:200]:
+        for o in sorted((o for o in allo if not o.get("hidden_admin")),
+                        key=lambda o: o["no"], reverse=True)[:200]:
             app = o.get("app") or {}
             client = o.get("client_name") or "Клиент"
             if o.get("client_username"):
@@ -964,6 +1081,18 @@ def create_app(core, bot) -> web.Application:
             promos=promo_list(),
             banned=sorted(core.banned),
         )
+
+    async def admin_clear_history(request):
+        """Убирает завершённые и отменённые заказы из таблицы админа. В CSV и в цифрах остаются."""
+        admin(request)
+        count = 0
+        for o in core.orders.values():
+            if o["status"] != "active" and not o.get("hidden_admin"):
+                o["hidden_admin"] = True
+                count += 1
+        if count:
+            core.save_state()
+        return ok(message="Таблица очищена" if count else "Очищать пока нечего", count=count)
 
     async def export_csv(request):
         user = admin(request)
@@ -1080,15 +1209,21 @@ def create_app(core, bot) -> web.Application:
     app.router.add_post("/api/orders", new_order)
     app.router.add_post("/api/draft", draft_action)
     app.router.add_post("/api/orders/{no}/action", order_action)
+    app.router.add_post("/api/orders/clear", clear_my_history)
     app.router.add_post("/api/orders/{no}/review", review)
+    app.router.add_get("/api/reviews", reviews_list)
+    app.router.add_get("/api/reviews/{no}/avatar", review_avatar)
+    app.router.add_post("/api/reviews/{no}/hide", review_hide)
     app.router.add_post("/api/orders/{no}/contact", contact)
     app.router.add_get("/api/orders/{no}/preview", preview)
     app.router.add_post("/api/promo/check", promo_check)
     app.router.add_get("/api/team/overview", overview)
     app.router.add_get("/api/team/orders/{no}", order_detail)
     app.router.add_post("/api/team/orders/{no}/action", team_action)
+    app.router.add_post("/api/team/history/clear", clear_team_history)
     app.router.add_post("/api/team/requisites", save_requisites)
     app.router.add_get("/api/admin/report", report)
+    app.router.add_post("/api/admin/history/clear", admin_clear_history)
     app.router.add_post("/api/admin/export", export_csv)
     app.router.add_post("/api/admin/accepting", toggle_accepting)
     app.router.add_post("/api/admin/ban", ban)

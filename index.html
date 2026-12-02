@@ -243,7 +243,7 @@
       .nav-dock { position: fixed; z-index: 30; left: 0; right: 0; bottom: 0; pointer-events: none;
         padding: 0 calc(12px + var(--safe-right)) calc(10px + var(--safe-bottom)) calc(12px + var(--safe-left)); }
       .nav-inner { position: relative; pointer-events: auto; max-width: 508px; margin: 0 auto; display: grid;
-        grid-template-columns: repeat(4, minmax(0, 1fr)); padding: 6px; border-radius: 20px;
+        grid-template-columns: repeat(5, minmax(0, 1fr)); padding: 6px; border-radius: 20px;
         background: rgba(12, 12, 12, 0.92); border: 1px solid var(--border);
         backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px); box-shadow: 0 14px 40px rgba(0,0,0,0.5); }
       .nav-indicator { position: absolute; top: 6px; bottom: 6px; left: 0; border-radius: 14px;
@@ -261,6 +261,39 @@
       .fallback-cta-inner { max-width: 508px; margin: 0 auto; display: flex; gap: 8px; }
       .fallback-cta .btn { min-height: 48px; box-shadow: 0 10px 30px rgba(0,0,0,0.45); }
       .fallback-cta .btn-ghost { background: #121212; }
+
+
+      .done-ov { position: fixed; inset: 0; z-index: 80; display: flex; flex-direction: column; align-items: center;
+        justify-content: center; gap: 18px; background: rgba(0,0,0,0.94); opacity: 0; visibility: hidden;
+        transition: opacity .25s, visibility .25s; text-align: center; padding: 24px; }
+      .done-ov.is-open { opacity: 1; visibility: visible; }
+      .done-ring { width: 88px; height: 88px; }
+      .done-ring circle { fill: none; stroke-width: 3; stroke-linecap: round; transform-origin: 50% 50%; }
+      .done-ring .track { stroke: #262626; }
+      .done-ring .arc { stroke: #ffffff; stroke-dasharray: 60 190; animation: doneSpin 1s linear infinite; }
+      .done-ring .check { fill: none; stroke: #ffffff; stroke-width: 4; stroke-linecap: round; stroke-linejoin: round;
+        stroke-dasharray: 48; stroke-dashoffset: 48; opacity: 0; }
+      .done-ov.is-ok .arc { animation: none; stroke-dasharray: 251 0; transition: stroke-dasharray .45s ease; }
+      .done-ov.is-ok .check { opacity: 1; animation: doneCheck .45s .3s ease forwards; }
+      .done-title { font-size: 18px; font-weight: 800; letter-spacing: .2px; }
+      .done-sub { font-size: 13px; color: var(--muted, #9a9a9a); max-width: 260px; line-height: 1.4; }
+      @keyframes doneSpin { to { transform: rotate(360deg); } }
+      @keyframes doneCheck { to { stroke-dashoffset: 0; } }
+      @media (prefers-reduced-motion: reduce) { .done-ring .arc { animation: none; } .done-ov.is-ok .check { animation-duration: .01s; } }
+
+
+      .rv-sum { display: flex; align-items: baseline; gap: 10px; }
+      .rv-avg { font-size: 34px; font-weight: 800; letter-spacing: -.5px; }
+      .rv-card { display: flex; flex-direction: column; gap: 10px; }
+      .rv-head { display: flex; align-items: center; gap: 12px; }
+      .rv-ava { flex: none; width: 42px; height: 42px; border-radius: 50%; overflow: hidden; background: #1a1a1a;
+        border: 1px solid var(--border); display: flex; align-items: center; justify-content: center;
+        font-weight: 800; font-size: 16px; }
+      .rv-ava img { width: 100%; height: 100%; object-fit: cover; display: block; }
+      .rv-name { font-weight: 700; font-size: 14px; line-height: 1.2; }
+      .rv-meta { font-size: 12px; color: var(--text-muted); }
+      .rv-stars { margin-left: auto; letter-spacing: 2px; font-size: 14px; white-space: nowrap; }
+      .rv-text { font-size: 14px; line-height: 1.45; white-space: pre-wrap; word-break: break-word; }
 
       .toast { position: fixed; top: calc(12px + var(--safe-top)); left: 50%; transform: translate(-50%, -18px);
         opacity: 0; visibility: hidden; pointer-events: none; z-index: 60; width: calc(100% - 32px); max-width: 460px;
@@ -371,6 +404,16 @@
         </filter>
         <rect width="100%" height="100%" filter="url(#cx-grain)" />
       </svg>
+    </div>
+
+    <div class="done-ov" id="doneOv" aria-live="polite">
+      <svg class="done-ring" viewBox="0 0 88 88" aria-hidden="true">
+        <circle class="track" cx="44" cy="44" r="40"></circle>
+        <circle class="arc" cx="44" cy="44" r="40"></circle>
+        <path class="check" d="M27 45 L39 57 L61 33"></path>
+      </svg>
+      <div class="done-title" id="doneTitle">Отправляю заказ…</div>
+      <div class="done-sub" id="doneSub"></div>
     </div>
 
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
@@ -494,9 +537,23 @@
       <section class="view" id="view-orders" aria-label="Заказы">
         <div class="section-head">
           <h1 class="h1">Заказы</h1>
-          <span class="muted">Обновляются сами</span>
+          <button type="button" class="btn btn-ghost btn-sm" id="clearOrdersBtn" hidden>Очистить историю</button>
         </div>
         <div id="ordersList" class="list-grid"><div class="skeleton"></div><div class="skeleton"></div></div>
+      </section>
+
+      <!-- ОТЗЫВЫ -->
+      <section class="view narrow" id="view-reviews" aria-label="Отзывы">
+        <div class="section-head">
+          <h1 class="h1">Отзывы</h1>
+          <span class="muted" id="reviewsCount"></span>
+        </div>
+        <div class="card rv-sum" id="reviewsSummary" hidden>
+          <span class="rv-avg" id="reviewsAvg">—</span>
+          <span class="muted" id="reviewsAvgStars"></span>
+        </div>
+        <div id="reviewsList" class="stack"></div>
+        <button type="button" class="btn btn-ghost" id="reviewsMoreBtn" hidden>Показать ещё</button>
       </section>
 
       <!-- 3. БОНУСЫ -->
@@ -550,7 +607,9 @@
             <button type="button" class="seg-btn is-selected" data-filter="free">Свободные</button>
             <button type="button" class="seg-btn" data-filter="mine">Мои</button>
             <button type="button" class="seg-btn" data-filter="all" id="teamAllFilter" hidden>Все активные</button>
+            <button type="button" class="seg-btn" data-filter="history">История</button>
           </div>
+          <button type="button" class="btn btn-ghost btn-sm" id="clearTeamHistoryBtn" hidden>Очистить историю</button>
           <div id="teamOrdersList" class="list-grid"></div>
         </div>
 
@@ -652,6 +711,7 @@
             <button type="button" class="seg-btn" data-state="done">Выданы</button>
             <button type="button" class="seg-btn" data-state="cancelled">Отменены</button>
           </div>
+          <button type="button" class="btn btn-ghost btn-sm" id="clearAdminHistoryBtn">Очистить таблицу</button>
           <div class="table-wrap"><table id="tableOrders"></table></div>
           <p class="muted" id="adminOrdersNote"></p>
         </div>
@@ -735,6 +795,13 @@
             <path d="M8 10h8M8 14h5" />
           </svg>
           <span>Заказы</span>
+        </button>
+
+        <button type="button" class="nav-btn" data-tab="reviews">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M5 5h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-7l-4 3v-3H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z" />
+          </svg>
+          <span>Отзывы</span>
         </button>
 
         <button type="button" class="nav-btn" data-tab="bonuses">
@@ -1154,6 +1221,7 @@
           if (state.subView === 'job') loadJob();
           else if (state.tab === 'order' && !state.subView) loadOrders();
           else if (state.tab === 'orders' && !state.subView) loadOrders();
+          else if (state.tab === 'reviews' && !state.subView) loadReviews(false);
           else if (state.tab === 'team' && !state.subView) loadTeamData();
           else if (state.tab === 'admin' && !state.subView) loadAdmin();
         }
@@ -1419,7 +1487,7 @@
               reviewBox.style.display = 'flex';
               reviewBox.style.flexDirection = 'column';
               reviewBox.style.gap = '10px';
-              reviewBox.appendChild(createEl('span', 'field-label', 'Оцени готовый эдит'));
+              reviewBox.appendChild(createEl('span', 'field-label', 'Оставь отзыв о готовом эдите'));
 
               var starsRow = createEl('div', 'stars');
               var chosenStars = 0;
@@ -1459,6 +1527,7 @@
               commentIn.maxLength = 300;
               commentIn.placeholder = 'Короткий комментарий (необязательно)';
               reviewBox.appendChild(commentIn);
+              reviewBox.appendChild(createEl('span', 'muted', 'Отзыв увидят все во вкладке «Отзывы»: твоё имя и фото из Telegram.'));
 
               var sendRevBtn = createEl('button', 'btn btn-white btn-sm', 'Отправить оценку');
               sendRevBtn.type = 'button';
@@ -1477,7 +1546,7 @@
                     }),
                   });
                   haptic('success');
-                  showToast('Спасибо, оценка отправлена');
+                  showToast('Спасибо, отзыв опубликован');
                   loadOrders();
                 } catch (err) {
                   sendRevBtn.disabled = false;
@@ -1915,6 +1984,134 @@
           }
         }
 
+        // ---------- отзывы ----------
+        var avatarCache = {};
+        var avatarQueue = [];
+        var avatarBusy = 0;
+        var reviewsShown = 0;
+
+        function loadAvatar(id, holder, name) {
+          function show(url) {
+            var img = document.createElement('img');
+            img.alt = '';
+            img.src = url;
+            holder.textContent = '';
+            holder.appendChild(img);
+          }
+          if (avatarCache[id]) {
+            if (avatarCache[id] !== 'none') show(avatarCache[id]);
+            return;
+          }
+          avatarQueue.push(function (done) {
+            var headers = { Authorization: 'tma ' + (tg && tg.initData ? tg.initData : '') };
+            fetch('/api/reviews/' + encodeURIComponent(id) + '/avatar', { headers: headers })
+              .then(function (r) { return r.ok ? r.blob() : null; })
+              .then(function (blob) {
+                if (blob && blob.size) {
+                  avatarCache[id] = URL.createObjectURL(blob);
+                  show(avatarCache[id]);
+                } else {
+                  avatarCache[id] = 'none';
+                }
+              })
+              .catch(function () {})
+              .then(done);
+          });
+          pumpAvatars();
+        }
+
+        function pumpAvatars() {
+          while (avatarBusy < 3 && avatarQueue.length) {
+            avatarBusy += 1;
+            avatarQueue.shift()(function () { avatarBusy -= 1; pumpAvatars(); });
+          }
+        }
+
+        function reviewCard(r) {
+          var card = createEl('div', 'card rv-card');
+          var head = createEl('div', 'rv-head');
+          var ava = createEl('div', 'rv-ava', (r.name || '?').trim().charAt(0).toUpperCase());
+          head.appendChild(ava);
+          var who = createEl('div', '');
+          who.appendChild(createEl('div', 'rv-name', r.name));
+          who.appendChild(createEl('div', 'rv-meta', r.date + (r.mine ? ' · твой отзыв' : '')));
+          head.appendChild(who);
+          head.appendChild(createEl('div', 'rv-stars', '★'.repeat(r.stars) + '☆'.repeat(5 - r.stars)));
+          card.appendChild(head);
+          if (r.comment) card.appendChild(createEl('div', 'rv-text', r.comment));
+          if (r.can_hide) {
+            card.appendChild(button('btn btn-ghost btn-sm', 'Скрыть отзыв', function () {
+              openConfirmModal('Скрыть отзыв?', 'Он пропадёт из вкладки «Отзывы» у всех.', async function () {
+                try {
+                  await api('/api/reviews/' + encodeURIComponent(r.id) + '/hide', { method: 'POST' });
+                  showToast('Отзыв скрыт');
+                  loadReviews(false);
+                } catch (err) {
+                  showToast(err.message, true);
+                }
+              });
+            }));
+          }
+          loadAvatar(r.id, ava, r.name);
+          return card;
+        }
+
+        async function loadReviews(more) {
+          var list = document.getElementById('reviewsList');
+          try {
+            var offset = more ? reviewsShown : 0;
+            var data = await api('/api/reviews?offset=' + offset);
+            if (!more) {
+              list.textContent = '';
+              reviewsShown = 0;
+            }
+            data.items.forEach(function (r) { list.appendChild(reviewCard(r)); });
+            reviewsShown += data.items.length;
+            var has = data.total > 0;
+            document.getElementById('reviewsSummary').hidden = !has;
+            document.getElementById('reviewsCount').textContent = has ? String(data.total) : '';
+            document.getElementById('reviewsAvg').textContent = has ? String(data.avg).replace('.', ',') : '—';
+            var full = Math.round(data.avg);
+            document.getElementById('reviewsAvgStars').textContent = has ? '★'.repeat(full) + '☆'.repeat(5 - full) : '';
+            document.getElementById('reviewsMoreBtn').hidden = !data.more;
+            if (!has) {
+              var empty = createEl('div', 'card');
+              empty.appendChild(createEl('h2', 'h2', 'Пока нет отзывов'));
+              empty.appendChild(createEl('p', 'muted', 'Первый отзыв появится после завершённого заказа.'));
+              list.appendChild(empty);
+            }
+          } catch (err) {
+            showToast(err.message, true);
+          }
+        }
+
+        function confirmClear(title, text, path, after) {
+          openConfirmModal(title, text, async function () {
+            try {
+              var res = await api(path, { method: 'POST' });
+              haptic('success');
+              showToast(res.message || 'Готово');
+              after();
+            } catch (err) {
+              showToast(err.message, true);
+            }
+          });
+        }
+
+        document.getElementById('reviewsMoreBtn').addEventListener('click', function () { loadReviews(true); });
+        document.getElementById('clearOrdersBtn').addEventListener('click', function () {
+          confirmClear('Очистить историю?', 'Завершённые и отменённые заказы пропадут из списка. Твои отзывы останутся.',
+            '/api/orders/clear', function () { lastOrdersSnapshot = ''; loadOrders(); });
+        });
+        document.getElementById('clearTeamHistoryBtn').addEventListener('click', function () {
+          confirmClear('Очистить историю?', 'Завершённые заказы пропадут из этого списка. Статистика и CSV не изменятся.',
+            '/api/team/history/clear', function () { lastTeamSnapshot = ''; loadTeamData(); });
+        });
+        document.getElementById('clearAdminHistoryBtn').addEventListener('click', function () {
+          confirmClear('Очистить таблицу?', 'Завершённые и отменённые заказы пропадут из таблицы. В CSV и в цифрах они останутся.',
+            '/api/admin/history/clear', function () { loadAdmin(); });
+        });
+
         async function loadOrders() {
           try {
             var data = await api('/api/orders');
@@ -1927,6 +2124,7 @@
               syncTelegramBars();
             }
             updateOrderBanner();
+            document.getElementById('clearOrdersBtn').hidden = !state.orders.some(function (o) { return !o.is_active; });
             var snapshot = JSON.stringify([state.orders, state.draft]);
             if (snapshot !== lastOrdersSnapshot) {
               lastOrdersSnapshot = snapshot;
@@ -1960,7 +2158,8 @@
                 data.requisites_preview || 'Реквизиты не заданы';
             }
             document.getElementById('teamAllFilter').hidden = !data.can_all;
-            var names = { free: 'Свободные', mine: 'Мои', all: 'Все активные' };
+            document.getElementById('clearTeamHistoryBtn').hidden = !(state.teamFilter === 'history' && (data.orders || []).length);
+            var names = { free: 'Свободные', mine: 'Мои', all: 'Все активные', history: 'История' };
             document.querySelectorAll('#teamOrderFilters .seg-btn').forEach(function (b) {
               var key = b.getAttribute('data-filter');
               b.textContent = names[key] + ' · ' + data.counts[key];
@@ -1975,6 +2174,14 @@
           } catch (err) {
             if (!quiet) showToast(err.message, true);
           }
+        }
+
+        function doneOverlay(mode, title, sub) {
+          var ov = document.getElementById('doneOv');
+          ov.classList.toggle('is-open', mode !== 'hide');
+          ov.classList.toggle('is-ok', mode === 'ok');
+          if (title) document.getElementById('doneTitle').textContent = title;
+          document.getElementById('doneSub').textContent = sub || '';
         }
 
         async function submitOrder() {
@@ -1996,6 +2203,7 @@
 
           state.submitting = true;
           syncTelegramBars();
+          doneOverlay('load', 'Отправляю заказ…', '');
           try {
             var res = await api('/api/orders', {
               method: 'POST',
@@ -2017,14 +2225,15 @@
             promoInput.value = '';
             document.getElementById('promoNote').textContent = '';
             syncOrderFormUI();
-            showToast(res.message || 'Готово! Скидывай исходники в боте');
+            doneOverlay('ok', 'Заказ создан', 'Теперь скинь исходники в чат с ботом');
             if (tg && typeof tg.close === 'function' && hasTgNative) {
               loadOrders();
-              window.setTimeout(function () { tg.close(); }, 900);
+              window.setTimeout(function () { tg.close(); }, 1700);
             } else {
-              switchScreen('orders');
+              window.setTimeout(function () { doneOverlay('hide'); switchScreen('orders'); }, 1700);
             }
           } catch (err) {
+            doneOverlay('hide');
             if (err.data && err.data.need_subscribe) {
               if (err.data.channel_url) state.channelUrl = err.data.channel_url;
               var subCard = document.getElementById('subCard');
@@ -2387,7 +2596,8 @@
           openLink(state.channelUrl);
         });
         loadBootstrap().then(function () {
-          var go = new URLSearchParams(location.search).get('go');
+          var go = new URLSearchParams(location.search).get('go')
+            || (tg && tg.initDataUnsafe && tg.initDataUnsafe.start_param) || '';
           if (go === 'orders') switchScreen('orders');
           else if (/^job_\d+$/.test(go || '') && state.role !== 'client') {
             state.tab = 'team';
