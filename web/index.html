@@ -8,7 +8,7 @@
     />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'none'; script-src 'self' 'unsafe-inline' https://telegram.org; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data:; media-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none';"
+      content="default-src 'none'; script-src 'self' 'unsafe-inline' https://telegram.org; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; base-uri 'none'; form-action 'none';"
     />
     <meta name="theme-color" content="#000000" />
     <link rel="icon" href="data:," />
@@ -243,7 +243,7 @@
       .nav-dock { position: fixed; z-index: 30; left: 0; right: 0; bottom: 0; pointer-events: none;
         padding: 0 calc(12px + var(--safe-right)) calc(10px + var(--safe-bottom)) calc(12px + var(--safe-left)); }
       .nav-inner { position: relative; pointer-events: auto; max-width: 508px; margin: 0 auto; display: grid;
-        grid-template-columns: repeat(4, minmax(0, 1fr)); padding: 6px; border-radius: 20px;
+        grid-template-columns: repeat(5, minmax(0, 1fr)); padding: 6px; border-radius: 20px;
         background: rgba(12, 12, 12, 0.92); border: 1px solid var(--border);
         backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px); box-shadow: 0 14px 40px rgba(0,0,0,0.5); }
       .nav-indicator { position: absolute; top: 6px; bottom: 6px; left: 0; border-radius: 14px;
@@ -261,6 +261,39 @@
       .fallback-cta-inner { max-width: 508px; margin: 0 auto; display: flex; gap: 8px; }
       .fallback-cta .btn { min-height: 48px; box-shadow: 0 10px 30px rgba(0,0,0,0.45); }
       .fallback-cta .btn-ghost { background: #121212; }
+
+
+      .done-ov { position: fixed; inset: 0; z-index: 80; display: flex; flex-direction: column; align-items: center;
+        justify-content: center; gap: 18px; background: rgba(0,0,0,0.94); opacity: 0; visibility: hidden;
+        transition: opacity .25s, visibility .25s; text-align: center; padding: 24px; }
+      .done-ov.is-open { opacity: 1; visibility: visible; }
+      .done-ring { width: 88px; height: 88px; }
+      .done-ring circle { fill: none; stroke-width: 3; stroke-linecap: round; transform-origin: 50% 50%; }
+      .done-ring .track { stroke: #262626; }
+      .done-ring .arc { stroke: #ffffff; stroke-dasharray: 60 190; animation: doneSpin 1s linear infinite; }
+      .done-ring .check { fill: none; stroke: #ffffff; stroke-width: 4; stroke-linecap: round; stroke-linejoin: round;
+        stroke-dasharray: 48; stroke-dashoffset: 48; opacity: 0; }
+      .done-ov.is-ok .arc { animation: none; stroke-dasharray: 251 0; transition: stroke-dasharray .45s ease; }
+      .done-ov.is-ok .check { opacity: 1; animation: doneCheck .45s .3s ease forwards; }
+      .done-title { font-size: 18px; font-weight: 800; letter-spacing: .2px; }
+      .done-sub { font-size: 13px; color: var(--muted, #9a9a9a); max-width: 260px; line-height: 1.4; }
+      @keyframes doneSpin { to { transform: rotate(360deg); } }
+      @keyframes doneCheck { to { stroke-dashoffset: 0; } }
+      @media (prefers-reduced-motion: reduce) { .done-ring .arc { animation: none; } .done-ov.is-ok .check { animation-duration: .01s; } }
+
+
+      .rv-sum { display: flex; align-items: baseline; gap: 10px; }
+      .rv-avg { font-size: 34px; font-weight: 800; letter-spacing: -.5px; }
+      .rv-card { display: flex; flex-direction: column; gap: 10px; }
+      .rv-head { display: flex; align-items: center; gap: 12px; }
+      .rv-ava { flex: none; width: 42px; height: 42px; border-radius: 50%; overflow: hidden; background: #1a1a1a;
+        border: 1px solid var(--border); display: flex; align-items: center; justify-content: center;
+        font-weight: 800; font-size: 16px; }
+      .rv-ava img { width: 100%; height: 100%; object-fit: cover; display: block; }
+      .rv-name { font-weight: 700; font-size: 14px; line-height: 1.2; }
+      .rv-meta { font-size: 12px; color: var(--text-muted); }
+      .rv-stars { margin-left: auto; letter-spacing: 2px; font-size: 14px; white-space: nowrap; }
+      .rv-text { font-size: 14px; line-height: 1.45; white-space: pre-wrap; word-break: break-word; }
 
       .toast { position: fixed; top: calc(12px + var(--safe-top)); left: 50%; transform: translate(-50%, -18px);
         opacity: 0; visibility: hidden; pointer-events: none; z-index: 60; width: calc(100% - 32px); max-width: 460px;
@@ -357,6 +390,79 @@
         *, *::before, *::after { animation: none !important; transition-duration: .01ms !important; }
       }
           #subCard.is-warn { outline: 2px solid var(--fg, currentColor); outline-offset: 2px; }
+
+      /* ---------- v3: фон, анимации, отзыв на весь экран ---------- */
+      .bg-layer::after { content: ""; position: absolute; inset: -40%;
+        background: conic-gradient(from 0deg at 50% 38%, transparent 0 58%, rgba(255,255,255,0.075) 72%, transparent 88%);
+        animation: sheen 34s linear infinite; }
+      @keyframes sheen { to { transform: rotate(360deg); } }
+      .btn:active, .tariff-btn:active, .topic:active, .list-btn:active, .nav-btn:active { transform: scale(0.97); }
+      .list-grid > .card, .stack > .card { animation: cardIn .38s cubic-bezier(.22,1,.36,1) both; }
+      .list-grid > .card:nth-child(2), .stack > .card:nth-child(2) { animation-delay: .05s; }
+      .list-grid > .card:nth-child(3), .stack > .card:nth-child(3) { animation-delay: .1s; }
+      .list-grid > .card:nth-child(n+4), .stack > .card:nth-child(n+4) { animation-delay: .14s; }
+      @keyframes cardIn { from { opacity: 0; transform: translateY(10px) scale(.985); } to { opacity: 1; transform: none; } }
+      .nav-btn { position: relative; }
+      .nav-dot { position: absolute; top: 6px; right: calc(50% - 18px); min-width: 8px; height: 8px; border-radius: 99px;
+        background: #fff; box-shadow: 0 0 0 3px rgba(0,0,0,.9), 0 0 12px rgba(255,255,255,.7); }
+      .nav-dot.is-num { min-width: 17px; height: 17px; font-size: 10px; font-weight: 800; color: #000; display: flex;
+        align-items: center; justify-content: center; padding: 0 4px; top: 2px; }
+      .team-btn .nav-dot { top: -5px; right: -5px; }
+      .team-btn { position: relative; }
+
+      .news-hero { display: flex; align-items: center; gap: 12px; width: 100%; padding: 14px 16px; border-radius: 16px;
+        border: 1px solid var(--border-strong); background: linear-gradient(120deg, rgba(255,255,255,.12), rgba(255,255,255,.03));
+        color: var(--text); text-align: left; cursor: pointer; font-family: inherit; position: relative; overflow: hidden; }
+      .news-hero::after { content: ""; position: absolute; inset: 0; transform: translateX(-120%);
+        background: linear-gradient(100deg, transparent, rgba(255,255,255,.14), transparent); animation: glint 5.5s ease-in-out 1.2s infinite; }
+      @keyframes glint { 0%, 60% { transform: translateX(-120%); } 100% { transform: translateX(120%); } }
+      .news-hero b { display: block; font-size: 14px; }
+      .news-hero .muted { display: block; font-size: 12px; margin-top: 2px; }
+      .news-ico { flex: none; width: 38px; height: 38px; border-radius: 12px; background: #fff; color: #000;
+        display: flex; align-items: center; justify-content: center; }
+      .news-ico svg { width: 20px; height: 20px; }
+      .news-new { margin-left: auto; font-size: 11px; font-weight: 800; background: #fff; color: #000; border-radius: 99px; padding: 3px 9px; }
+
+      .rv-dist { display: flex; flex-direction: column; gap: 5px; flex: 1; }
+      .rv-dist-row { display: grid; grid-template-columns: 12px 1fr 24px; align-items: center; gap: 8px; font-size: 11px; color: var(--text-muted); }
+      .rv-dist-bar { height: 5px; border-radius: 9px; background: rgba(255,255,255,.08); overflow: hidden; }
+      .rv-dist-bar i { display: block; height: 100%; background: #fff; border-radius: 9px; transform-origin: left; animation: grow .7s cubic-bezier(.22,1,.36,1) both; }
+      @keyframes grow { from { transform: scaleX(0); } }
+      .rv-sum { flex-direction: row; align-items: center; gap: 18px; }
+      .rv-sum > .rv-avg { min-width: 64px; text-align: center; }
+      .works-card { flex-direction: row; }
+
+      .rvo { position: fixed; inset: 0; z-index: 90; display: flex; align-items: center; justify-content: center;
+        padding: calc(24px + var(--safe-top)) 22px calc(24px + var(--safe-bottom)); background: radial-gradient(ellipse 120% 70% at 50% 0%, #1c1c1c 0%, #000 65%);
+        opacity: 0; visibility: hidden; transition: opacity .3s, visibility .3s; overflow-y: auto; }
+      .rvo.is-open { opacity: 1; visibility: visible; }
+      .rvo-box { width: 100%; max-width: 420px; display: flex; flex-direction: column; gap: 16px; text-align: center;
+        transform: translateY(18px); transition: transform .45s cubic-bezier(.22,1,.36,1); }
+      .rvo.is-open .rvo-box { transform: none; }
+      .rvo-title { font-family: 'Unbounded', 'Manrope', sans-serif; font-size: 26px; font-weight: 600; letter-spacing: -.03em; margin: 0; }
+      .rvo-stars { display: flex; justify-content: center; gap: 6px; margin: 6px 0 0; }
+      .rvo-star { width: 54px; height: 54px; border: 0; background: none; color: #3a3a3a; cursor: pointer; padding: 0;
+        transition: color .15s, transform .25s cubic-bezier(.34,1.56,.64,1); }
+      .rvo-star svg { width: 100%; height: 100%; display: block; }
+      .rvo-star.is-on { color: #fff; filter: drop-shadow(0 0 10px rgba(255,255,255,.55)); }
+      .rvo-star.pop { animation: starPop .38s cubic-bezier(.34,1.56,.64,1); }
+      @keyframes starPop { 0% { transform: scale(.6); } 60% { transform: scale(1.25); } 100% { transform: scale(1); } }
+      .rvo-hint { min-height: 20px; font-size: 14px; color: var(--text-muted); }
+      .rvo-box textarea { text-align: left; min-height: 96px; }
+      .rvo-done { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+        gap: 16px; background: #000; opacity: 0; visibility: hidden; transition: opacity .3s; }
+      .rvo.is-sent .rvo-done { opacity: 1; visibility: visible; }
+      .rvo-done svg { width: 92px; height: 92px; }
+      .rvo-done circle { fill: none; stroke: #fff; stroke-width: 3; stroke-dasharray: 252; stroke-dashoffset: 252; }
+      .rvo-done path { fill: none; stroke: #fff; stroke-width: 4; stroke-linecap: round; stroke-linejoin: round; stroke-dasharray: 50; stroke-dashoffset: 50; }
+      .rvo.is-sent .rvo-done circle { animation: draw .6s ease forwards; }
+      .rvo.is-sent .rvo-done path { animation: draw .4s .45s ease forwards; }
+      @keyframes draw { to { stroke-dashoffset: 0; } }
+
+      .hero-act { border-color: var(--border-strong); background: linear-gradient(140deg, rgba(255,255,255,.1), rgba(255,255,255,.02)); }
+      .hero-act .btn { min-height: 52px; font-size: 15px; }
+      .works-card { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+      @media (prefers-reduced-motion: reduce) { .bg-layer::after, .news-hero::after, .list-grid > .card, .stack > .card { animation: none; } }
     </style>
   </head>
   <body>
@@ -373,6 +479,33 @@
       </svg>
     </div>
 
+    <div class="done-ov" id="doneOv" aria-live="polite">
+      <svg class="done-ring" viewBox="0 0 88 88" aria-hidden="true">
+        <circle class="track" cx="44" cy="44" r="40"></circle>
+        <circle class="arc" cx="44" cy="44" r="40"></circle>
+        <path class="check" d="M27 45 L39 57 L61 33"></path>
+      </svg>
+      <div class="done-title" id="doneTitle">Отправляю заказ…</div>
+      <div class="done-sub" id="doneSub"></div>
+    </div>
+
+    <div class="rvo" id="rvOv" role="dialog" aria-modal="true" aria-labelledby="rvoTitle">
+      <div class="rvo-box">
+        <h2 class="rvo-title" id="rvoTitle">Как тебе эдит?</h2>
+        <p class="muted">Заказ №<span id="rvoNo"></span> готов. Поставь оценку — отзыв увидят другие клиенты.</p>
+        <div class="rvo-stars" id="rvoStars"></div>
+        <div class="rvo-hint" id="rvoHint">Нажми на звезду</div>
+        <textarea class="textarea" id="rvoText" maxlength="300" placeholder="Комментарий (необязательно)"></textarea>
+        <button type="button" class="btn btn-white" id="rvoSend">Отправить отзыв</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="rvoLater">Позже</button>
+      </div>
+      <div class="rvo-done">
+        <svg viewBox="0 0 88 88" aria-hidden="true"><circle cx="44" cy="44" r="40"></circle><path d="M27 45 L39 57 L61 33"></path></svg>
+        <h2 class="rvo-title">Спасибо за отзыв</h2>
+        <p class="muted">Он уже в разделе «Отзывы»</p>
+      </div>
+    </div>
+
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
     <div class="shell" id="shell">
@@ -384,6 +517,7 @@
             <path d="M16 5.5a3 3 0 010 5.6M17.5 14.4c1.7.7 2.7 2.3 3 4.6" />
           </svg>
           <span>Команда</span>
+          <i class="nav-dot is-num" id="teamBadge" hidden></i>
         </button>
         <!-- Кнопка «Админ»: только для админа (проверяет сервер) -->
         <button type="button" class="team-btn" id="adminNavBtn" hidden>
@@ -408,6 +542,12 @@
             <button type="button" class="btn btn-sm btn-white" id="bannerBtn">Открыть</button>
           </div>
         </div>
+
+        <button type="button" class="news-hero" id="newsHero" hidden>
+          <span class="news-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h13a2 2 0 0 1 2 2v12H6a2 2 0 0 1-2-2V5z"/><path d="M8 9h7M8 13h5"/></svg></span>
+          <span><b id="newsHeroTitle"></b><span class="muted" id="newsHeroSub">Новости и акции</span></span>
+          <span class="news-new" id="newsHeroNew" hidden>Новое</span>
+        </button>
 
         <button type="button" class="guide-cta" id="orderGuidesBtn">
           <span class="play"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 5l12 7-12 7z" /></svg></span>
@@ -485,7 +625,7 @@
               </div>
               <div class="price-big" id="finalPrice">100 ₽</div>
             </div>
-            <p class="muted">Исходники отправишь следующим шагом в чат с ботом. Оплата — после превью.</p>
+            <p class="muted">После нажатия «Заказать» откроется чат с ботом — там отправишь исходники. Оплата только после превью.</p>
           </div>
         </div>
       </section>
@@ -494,31 +634,31 @@
       <section class="view" id="view-orders" aria-label="Заказы">
         <div class="section-head">
           <h1 class="h1">Заказы</h1>
-          <span class="muted">Обновляются сами</span>
+          <button type="button" class="btn btn-ghost btn-sm" id="clearOrdersBtn" hidden>Очистить историю</button>
         </div>
         <div id="ordersList" class="list-grid"><div class="skeleton"></div><div class="skeleton"></div></div>
       </section>
 
-      <!-- 3. БОНУСЫ -->
-      <section class="view narrow" id="view-bonuses" aria-label="Бонусы">
-        <h1 class="h1">Бонусы</h1>
-        <div class="card">
-          <div class="section-head"><h2 class="h2">Скидка постоянного клиента</h2><span class="soon-badge">В скором времени</span></div>
+      <!-- ОТЗЫВЫ -->
+      <section class="view narrow" id="view-reviews" aria-label="Отзывы">
+        <div class="section-head">
+          <h1 class="h1">Отзывы</h1>
+          <span class="muted" id="reviewsCount"></span>
         </div>
-        <div class="card">
-          <div class="section-head"><h2 class="h2">Пригласи друга</h2><span class="soon-badge">В скором времени</span></div>
+        <div class="card rv-sum" id="reviewsSummary" hidden>
+          <div><span class="rv-avg" id="reviewsAvg">—</span><div class="muted" id="reviewsAvgStars" style="text-align:center"></div></div>
+          <div class="rv-dist" id="reviewsDist"></div>
         </div>
-        <div class="card">
-          <div class="section-head"><h2 class="h2">Промокоды</h2><span class="soon-badge">В скором времени</span></div>
-        </div>
-        <p class="muted">Скидки появятся позже — новости о запуске будут в нашем канале.</p>
+        <button type="button" class="card works-card" id="worksCard" style="cursor:pointer;color:inherit;font-family:inherit;text-align:left"><span><b>Наши работы</b><br><span class="muted">Примеры эдитов в канале</span></span><span class="muted">Смотреть</span></button>
+        <div id="reviewsList" class="stack"></div>
+        <button type="button" class="btn btn-ghost" id="reviewsMoreBtn" hidden>Показать ещё</button>
       </section>
 
       <!-- 4. ЕЩЁ -->
       <section class="view narrow" id="view-more" aria-label="Ещё">
         <h1 class="h1">Ещё</h1>
         <button type="button" class="list-btn" id="openGuidesBtn"><span>Примеры тарифов</span><span class="muted">Видео →</span></button>
-        <button type="button" class="list-btn" id="openNewsBtn"><span>Новости и акции</span><span class="muted" id="newsCountLabel">0 →</span></button>
+        <button type="button" class="list-btn" id="openWorksBtn"><span>Наши работы</span><span class="muted">Канал →</span></button>
         <button type="button" class="list-btn" id="openChannelBtn"><span>Канал CortexEdits</span><span class="muted">Открыть →</span></button>
         <button type="button" class="list-btn" id="openSupportBtn"><span>Поддержка</span><span class="muted">Написать →</span></button>
       </section>
@@ -533,6 +673,7 @@
       <!-- НОВОСТИ -->
       <section class="view narrow" id="view-news" aria-label="Новости и акции">
         <h1 class="h1">Новости и акции</h1>
+        <p class="muted">Скидки, обновления и новые тарифы — всё здесь.</p>
         <div id="newsList" class="stack"></div>
       </section>
 
@@ -550,7 +691,9 @@
             <button type="button" class="seg-btn is-selected" data-filter="free">Свободные</button>
             <button type="button" class="seg-btn" data-filter="mine">Мои</button>
             <button type="button" class="seg-btn" data-filter="all" id="teamAllFilter" hidden>Все активные</button>
+            <button type="button" class="seg-btn" data-filter="history">История</button>
           </div>
+          <button type="button" class="btn btn-ghost btn-sm" id="clearTeamHistoryBtn" hidden>Очистить историю</button>
           <div id="teamOrdersList" class="list-grid"></div>
         </div>
 
@@ -628,6 +771,7 @@
 
         <div id="admin-reports" class="stack">
           <div id="adminTotals" class="kpi-grid"></div>
+          <div class="card"><h2 class="h2">Заходы в приложение</h2><div class="kpi-grid" id="adminVisits"></div><p class="muted" id="adminVisitsNote"></p></div>
           <div class="card">
             <h2 class="h2">По периодам</h2>
             <div class="table-wrap"><table id="tablePeriods"></table></div>
@@ -652,6 +796,7 @@
             <button type="button" class="seg-btn" data-state="done">Выданы</button>
             <button type="button" class="seg-btn" data-state="cancelled">Отменены</button>
           </div>
+          <button type="button" class="btn btn-ghost btn-sm" id="clearAdminHistoryBtn">Очистить таблицу</button>
           <div class="table-wrap"><table id="tableOrders"></table></div>
           <p class="muted" id="adminOrdersNote"></p>
         </div>
@@ -699,6 +844,13 @@
             <div id="adminNewsList" class="stack"></div>
           </div>
           <div class="card">
+            <h2 class="h2">Бот и данные</h2>
+            <p class="muted">Отзывы хранятся отдельным файлом и не пропадают при обновлении бота.</p>
+            <button type="button" class="btn" id="backupReviewsBtn">Копия отзывов — в чат</button>
+            <button type="button" class="btn" id="resetStatsBtn">Сбросить статистику</button>
+            <button type="button" class="btn btn-quiet" id="restartBotBtn">Перезапустить бота</button>
+          </div>
+          <div class="card">
             <h2 class="h2">Рассылка</h2>
             <textarea class="textarea" id="broadcastInput" maxlength="1000" placeholder="Текст рассылки всем пользователям"></textarea>
             <button type="button" class="btn" id="previewBroadcastBtn">Предпросмотр и отправка</button>
@@ -712,7 +864,7 @@
       <div class="fallback-cta-inner">
         <button type="button" class="btn btn-ghost" id="fallbackBackBtn" hidden>Назад</button>
         <button type="button" class="btn btn-white" id="fallbackMainBtn" style="flex:1">
-          Продолжить в боте
+          Заказать
         </button>
       </div>
     </div>
@@ -737,11 +889,19 @@
           <span>Заказы</span>
         </button>
 
-        <button type="button" class="nav-btn" data-tab="bonuses">
+        <button type="button" class="nav-btn" data-tab="reviews">
           <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M12 3l2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.3 6.8 19.1l1-5.8L3.5 9.2l5.9-.9L12 3z" />
+            <path d="M5 5h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-7l-4 3v-3H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z" />
           </svg>
-          <span>Бонусы</span>
+          <span>Отзывы</span>
+        </button>
+
+        <button type="button" class="nav-btn" data-tab="news">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M4 5h13a2 2 0 0 1 2 2v12H6a2 2 0 0 1-2-2V5z" /><path d="M8 9h7M8 13h5" />
+          </svg>
+          <span>Новости</span>
+          <i class="nav-dot" id="newsDot" hidden></i>
         </button>
 
         <button type="button" class="nav-btn" data-tab="more">
@@ -774,6 +934,7 @@
         var tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
         var hasTgNative = Boolean(tg && tg.MainButton && tg.platform && tg.platform !== 'unknown');
         var DRAFT_KEY = 'cortex_order_draft_v2';
+        var NEWS_SEEN_KEY = 'cx_news_seen';
 
         var TARIFF_NAMES = { 50: 'База', 100: 'Основная', 150: 'Максимум' };
         var FORMATS = ['9:16', '16:9'];
@@ -796,6 +957,9 @@
           promo: null,
           draft: null,
           news: [],
+          pendingReview: null,
+          worksUrl: '',
+          freeCount: 0,
           guides: [],
           teamFilter: 'free',
           teamTab: 'orders',
@@ -1108,7 +1272,7 @@
               }
               if (showMain) {
                 tg.MainButton.setParams({
-                  text: state.activeOrder ? 'Открыть мой заказ' : 'Продолжить в боте',
+                  text: state.activeOrder ? 'Открыть мой заказ' : 'Заказать',
                   color: '#FFFFFF',
                   text_color: '#000000',
                   is_active: !state.submitting,
@@ -1125,7 +1289,7 @@
             fallbackBackBtn.hidden = !showBack;
             fallbackMainBtn.hidden = !showMain;
             fallbackMainBtn.disabled = state.submitting;
-            fallbackMainBtn.textContent = state.activeOrder ? 'Открыть мой заказ' : 'Продолжить в боте';
+            fallbackMainBtn.textContent = state.activeOrder ? 'Открыть мой заказ' : 'Заказать';
           }
         }
 
@@ -1154,6 +1318,8 @@
           if (state.subView === 'job') loadJob();
           else if (state.tab === 'order' && !state.subView) loadOrders();
           else if (state.tab === 'orders' && !state.subView) loadOrders();
+          else if (state.tab === 'reviews' && !state.subView) loadReviews(false);
+          else if (state.tab === 'news' && !state.subView) markNewsSeen();
           else if (state.tab === 'team' && !state.subView) loadTeamData();
           else if (state.tab === 'admin' && !state.subView) loadAdmin();
         }
@@ -1415,77 +1581,8 @@
             if (actions.childNodes.length) card.appendChild(actions);
 
             if (order.is_completed && !order.reviewed) {
-              var reviewBox = createEl('div', 'card-soft');
-              reviewBox.style.display = 'flex';
-              reviewBox.style.flexDirection = 'column';
-              reviewBox.style.gap = '10px';
-              reviewBox.appendChild(createEl('span', 'field-label', 'Оцени готовый эдит'));
-
-              var starsRow = createEl('div', 'stars');
-              var chosenStars = 0;
-              var starBtns = [];
-              for (var s = 1; s <= 5; s++) {
-                (function (val) {
-                  var sb = createEl('button', 'star-btn');
-                  sb.type = 'button';
-                  sb.setAttribute('aria-label', val + ' из 5');
-                  var svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-                  svg.setAttribute('width', '18');
-                  svg.setAttribute('height', '18');
-                  svg.setAttribute('viewBox', '0 0 24 24');
-                  svg.setAttribute('fill', 'currentColor');
-                  var p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-                  p.setAttribute(
-                    'd',
-                    'M12 3l2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.3 6.8 19.1l1-5.8L3.5 9.2l5.9-.9L12 3z'
-                  );
-                  svg.appendChild(p);
-                  sb.appendChild(svg);
-                  sb.addEventListener('click', function () {
-                    chosenStars = val;
-                    haptic('light');
-                    starBtns.forEach(function (b, idx) {
-                      b.classList.toggle('is-active', idx < val);
-                    });
-                  });
-                  starBtns.push(sb);
-                  starsRow.appendChild(sb);
-                })(s);
-              }
-              reviewBox.appendChild(starsRow);
-
-              var commentIn = createEl('input', 'input');
-              commentIn.type = 'text';
-              commentIn.maxLength = 300;
-              commentIn.placeholder = 'Короткий комментарий (необязательно)';
-              reviewBox.appendChild(commentIn);
-
-              var sendRevBtn = createEl('button', 'btn btn-white btn-sm', 'Отправить оценку');
-              sendRevBtn.type = 'button';
-              sendRevBtn.addEventListener('click', async function () {
-                if (!chosenStars) {
-                  showToast('Выбери от 1 до 5 звёзд', true);
-                  return;
-                }
-                sendRevBtn.disabled = true;
-                try {
-                  await api('/api/orders/' + encodeURIComponent(order.id) + '/review', {
-                    method: 'POST',
-                    body: JSON.stringify({
-                      stars: chosenStars,
-                      comment: cleanControlChars(commentIn.value, 300),
-                    }),
-                  });
-                  haptic('success');
-                  showToast('Спасибо, оценка отправлена');
-                  loadOrders();
-                } catch (err) {
-                  sendRevBtn.disabled = false;
-                  showToast(err.message, true);
-                }
-              });
-              reviewBox.appendChild(sendRevBtn);
-              card.appendChild(reviewBox);
+              var rvBtn = button('btn btn-white', 'Оставить отзыв', function () { rvo.skipped[order.id] = false; openReview(order.id); });
+              card.appendChild(rvBtn);
             }
 
             list.appendChild(card);
@@ -1500,6 +1597,7 @@
             });
             haptic('success');
             showToast(res.message || 'Статус заказа обновлён');
+            if (action === 'complete') { await loadBootstrap(); if (state.pendingReview) openReview(state.pendingReview); }
           } catch (err) {
             showToast(err.message, true);
           }
@@ -1507,7 +1605,7 @@
         }
 
         function renderMore() {
-          document.getElementById('newsCountLabel').textContent = state.news.length + ' →';
+          updateNewsUI();
 
           var guidesList = document.getElementById('guidesList');
           guidesList.textContent = '';
@@ -1835,6 +1933,17 @@
             var data = await api('/api/admin/report');
             renderReport(data.report);
             renderAdminData(data);
+            var vs = data.visits || {};
+            var vbox = document.getElementById('adminVisits');
+            vbox.textContent = '';
+            [['Сегодня', vs.today], ['7 дней', vs.week], ['30 дней', vs.month]].forEach(function (p) {
+              var box = createEl('div', 'kpi-box');
+              box.appendChild(createEl('div', 'muted', p[0]));
+              box.appendChild(createEl('div', 'kpi-val', (p[1] ? p[1].people : 0) + ' чел.'));
+              box.appendChild(createEl('div', 'muted', 'открытий: ' + (p[1] ? p[1].opens : 0)));
+              vbox.appendChild(box);
+            });
+            document.getElementById('adminVisitsNote').textContent = 'Человек — уникальные пользователи. Запускали бота за всё время: ' + (vs.started_bot || 0) + (vs.since ? '. Статистика с ' + vs.since : '') + '.';
           } catch (err) {
             showToast(err.message, true);
           }
@@ -1901,6 +2010,9 @@
             state.supportUrl = data.support_url || '';
             state.news = data.news || [];
             state.guides = data.guides || [];
+            state.worksUrl = data.works_url || '';
+            state.pendingReview = data.pending_review || null;
+            state.freeCount = data.free_count || 0;
 
             var isTeam = state.role === 'dev' || state.role === 'admin';
             teamNavBtn.hidden = !isTeam;
@@ -1910,10 +2022,241 @@
             if (!data.accepting_orders && !isTeam) showToast('Приём заказов временно закрыт');
 
             renderMore();
+            updateTeamBadge();
           } catch (err) {
             showToast(err.message, true);
           }
         }
+
+        // ---------- новости ----------
+        function newsMaxId() {
+          return state.news.reduce(function (m, n) { return Math.max(m, n.id || 0); }, 0);
+        }
+        function newsSeen() {
+          try { return parseInt(window.localStorage.getItem(NEWS_SEEN_KEY) || '0', 10) || 0; } catch (_) { return 0; }
+        }
+        function markNewsSeen() {
+          try { window.localStorage.setItem(NEWS_SEEN_KEY, String(newsMaxId())); } catch (_) {}
+          updateNewsUI();
+        }
+        function updateNewsUI() {
+          var fresh = newsMaxId() > newsSeen();
+          var dot = document.getElementById('newsDot');
+          dot.hidden = !fresh || state.tab === 'news';
+          var hero = document.getElementById('newsHero');
+          var latest = state.news[0];
+          hero.hidden = !latest;
+          if (latest) {
+            document.getElementById('newsHeroTitle').textContent = latest.title;
+            document.getElementById('newsHeroNew').hidden = !fresh;
+          }
+        }
+        function updateTeamBadge() {
+          var b = document.getElementById('teamBadge');
+          b.hidden = !(state.freeCount > 0);
+          b.textContent = state.freeCount > 9 ? '9+' : String(state.freeCount);
+        }
+
+        // ---------- отзыв на весь экран ----------
+        var STAR_PATH = 'M12 3l2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.3 6.8 19.1l1-5.8L3.5 9.2l5.9-.9L12 3z';
+        var STAR_WORDS = ['', 'Ужасно', 'Плохо', 'Нормально', 'Хорошо', 'Отлично!'];
+        var rvo = { no: null, stars: 0, busy: false, skipped: {} };
+        function paintStars(n, pop) {
+          document.querySelectorAll('#rvoStars .rvo-star').forEach(function (b, i) {
+            b.classList.toggle('is-on', i < n);
+            if (pop && i === n - 1) { b.classList.remove('pop'); void b.offsetWidth; b.classList.add('pop'); }
+          });
+          document.getElementById('rvoHint').textContent = n ? STAR_WORDS[n] : 'Нажми на звезду';
+        }
+        function openReview(no) {
+          if (!no || rvo.skipped[no] || rvo.no === no) return;
+          rvo.no = no; rvo.stars = 0; rvo.busy = false;
+          var box = document.getElementById('rvoStars');
+          box.textContent = '';
+          for (var i = 1; i <= 5; i++) {
+            (function (val) {
+              var b = createEl('button', 'rvo-star');
+              b.type = 'button';
+              b.setAttribute('aria-label', val + ' из 5');
+              b.innerHTML = '<svg viewBox="0 0 24 24" fill="currentColor"><path d="' + STAR_PATH + '"/></svg>';
+              b.addEventListener('click', function () { rvo.stars = val; haptic('light'); paintStars(val, true); });
+              box.appendChild(b);
+            })(i);
+          }
+          paintStars(0);
+          document.getElementById('rvoNo').textContent = no;
+          document.getElementById('rvoText').value = '';
+          var ov = document.getElementById('rvOv');
+          ov.classList.remove('is-sent');
+          ov.classList.add('is-open');
+        }
+        function closeReview(skip) {
+          if (skip && rvo.no) rvo.skipped[rvo.no] = true;
+          document.getElementById('rvOv').classList.remove('is-open', 'is-sent');
+          rvo.no = null;
+        }
+        document.getElementById('rvoLater').addEventListener('click', function () { closeReview(true); });
+        document.getElementById('rvoSend').addEventListener('click', async function () {
+          if (rvo.busy || !rvo.no) return;
+          if (!rvo.stars) return showToast('Выбери от 1 до 5 звёзд', true);
+          rvo.busy = true;
+          try {
+            await api('/api/orders/' + encodeURIComponent(rvo.no) + '/review', {
+              method: 'POST',
+              body: JSON.stringify({ stars: rvo.stars, comment: cleanControlChars(document.getElementById('rvoText').value, 300) }),
+            });
+            haptic('success');
+            state.pendingReview = null;
+            document.getElementById('rvOv').classList.add('is-sent');
+            window.setTimeout(function () { closeReview(false); lastOrdersSnapshot = ''; switchScreen('reviews'); }, 1900);
+          } catch (err) {
+            rvo.busy = false;
+            if (/уже отправлен/.test(err.message)) closeReview(false);
+            showToast(err.message, true);
+          }
+        });
+        document.getElementById('newsHero').addEventListener('click', function () { haptic('light'); switchScreen('news'); });
+        document.getElementById('worksCard').addEventListener('click', function () { openLink(state.worksUrl); });
+
+        // ---------- отзывы ----------
+        var avatarCache = {};
+        var avatarQueue = [];
+        var avatarBusy = 0;
+        var reviewsShown = 0;
+
+        function loadAvatar(id, holder, name) {
+          function show(url) {
+            var img = document.createElement('img');
+            img.alt = '';
+            img.onerror = function () { avatarCache[id] = 'none'; holder.textContent = (name || '?').trim().charAt(0).toUpperCase(); };
+            img.src = url;
+            holder.textContent = '';
+            holder.appendChild(img);
+          }
+          if (avatarCache[id]) {
+            if (avatarCache[id] !== 'none') show(avatarCache[id]);
+            return;
+          }
+          avatarQueue.push(function (done) {
+            var headers = { Authorization: 'tma ' + (tg && tg.initData ? tg.initData : '') };
+            fetch('/api/reviews/' + encodeURIComponent(id) + '/avatar', { headers: headers })
+              .then(function (r) { return r.ok ? r.blob() : null; })
+              .then(function (blob) {
+                if (blob && blob.size) {
+                  avatarCache[id] = URL.createObjectURL(blob);
+                  show(avatarCache[id]);
+                } else {
+                  avatarCache[id] = 'none';
+                }
+              })
+              .catch(function () {})
+              .then(done);
+          });
+          pumpAvatars();
+        }
+
+        function pumpAvatars() {
+          while (avatarBusy < 3 && avatarQueue.length) {
+            avatarBusy += 1;
+            avatarQueue.shift()(function () { avatarBusy -= 1; pumpAvatars(); });
+          }
+        }
+
+        function reviewCard(r) {
+          var card = createEl('div', 'card rv-card');
+          var head = createEl('div', 'rv-head');
+          var ava = createEl('div', 'rv-ava', (r.name || '?').trim().charAt(0).toUpperCase());
+          head.appendChild(ava);
+          var who = createEl('div', '');
+          who.appendChild(createEl('div', 'rv-name', r.name));
+          who.appendChild(createEl('div', 'rv-meta', r.date + (r.mine ? ' · твой отзыв' : '')));
+          head.appendChild(who);
+          head.appendChild(createEl('div', 'rv-stars', '★'.repeat(r.stars) + '☆'.repeat(5 - r.stars)));
+          card.appendChild(head);
+          if (r.comment) card.appendChild(createEl('div', 'rv-text', r.comment));
+          if (r.can_delete) {
+            card.appendChild(button('btn btn-ghost btn-sm', 'Удалить отзыв', function () {
+              openConfirmModal('Удалить отзыв?', 'Он пропадёт из вкладки «Отзывы» у всех. Вернуть нельзя.', async function () {
+                try {
+                  await api('/api/reviews/' + encodeURIComponent(r.id), { method: 'DELETE' });
+                  showToast('Отзыв удалён');
+                  loadReviews(false);
+                } catch (err) {
+                  showToast(err.message, true);
+                }
+              });
+            }));
+          }
+          loadAvatar(r.id, ava, r.name);
+          return card;
+        }
+
+        async function loadReviews(more) {
+          var list = document.getElementById('reviewsList');
+          try {
+            var offset = more ? reviewsShown : 0;
+            var data = await api('/api/reviews?offset=' + offset);
+            if (!more) {
+              list.textContent = '';
+              reviewsShown = 0;
+            }
+            data.items.forEach(function (r) { list.appendChild(reviewCard(r)); });
+            reviewsShown += data.items.length;
+            var has = data.total > 0;
+            document.getElementById('reviewsSummary').hidden = !has;
+            document.getElementById('reviewsCount').textContent = has ? String(data.total) : '';
+            document.getElementById('reviewsAvg').textContent = has ? String(data.avg).replace('.', ',') : '—';
+            var full = Math.round(data.avg);
+            document.getElementById('reviewsAvgStars').textContent = has ? '★'.repeat(full) + '☆'.repeat(5 - full) : '';
+            var dist = document.getElementById('reviewsDist');
+            dist.textContent = '';
+            (data.dist || []).forEach(function (cnt, i) {
+              var row = createEl('div', 'rv-dist-row');
+              row.appendChild(createEl('span', '', String(5 - i)));
+              var bar = createEl('div', 'rv-dist-bar'); var fill = createEl('i');
+              fill.style.width = (data.total ? Math.round(cnt * 100 / data.total) : 0) + '%';
+              bar.appendChild(fill); row.appendChild(bar);
+              row.appendChild(createEl('span', '', String(cnt)));
+              dist.appendChild(row);
+            });
+            document.getElementById('reviewsMoreBtn').hidden = !data.more;
+            if (!has) {
+              var empty = createEl('div', 'card');
+              empty.appendChild(createEl('h2', 'h2', 'Пока нет отзывов'));
+              empty.appendChild(createEl('p', 'muted', 'Первый отзыв появится после завершённого заказа.'));
+              list.appendChild(empty);
+            }
+          } catch (err) {
+            showToast(err.message, true);
+          }
+        }
+
+        function confirmClear(title, text, path, after) {
+          openConfirmModal(title, text, async function () {
+            try {
+              var res = await api(path, { method: 'POST' });
+              haptic('success');
+              showToast(res.message || 'Готово');
+              after();
+            } catch (err) {
+              showToast(err.message, true);
+            }
+          });
+        }
+
+        document.getElementById('reviewsMoreBtn').addEventListener('click', function () { loadReviews(true); });
+        document.getElementById('clearOrdersBtn').addEventListener('click', function () {
+          confirmClear('Очистить историю?', 'Завершённые и отменённые заказы пропадут из списка. Твои отзывы останутся.',
+            '/api/orders/clear', function () { lastOrdersSnapshot = ''; loadOrders(); });
+        });
+        document.getElementById('clearTeamHistoryBtn').addEventListener('click', function () {
+          confirmClear('Очистить историю?', 'Завершённые заказы пропадут из этого списка. Статистика и CSV не изменятся.',
+            '/api/team/history/clear', function () { lastTeamSnapshot = ''; loadTeamData(); });
+        });
+        document.getElementById('clearAdminHistoryBtn').addEventListener('click', function () {
+          confirmClear('Очистить таблицу?', 'Завершённые и отменённые заказы пропадут из таблицы. В CSV и в цифрах они останутся.',
+            '/api/admin/history/clear', function () { loadAdmin(); });
+        });
 
         async function loadOrders() {
           try {
@@ -1927,6 +2270,7 @@
               syncTelegramBars();
             }
             updateOrderBanner();
+            document.getElementById('clearOrdersBtn').hidden = !state.orders.some(function (o) { return !o.is_active; });
             var snapshot = JSON.stringify([state.orders, state.draft]);
             if (snapshot !== lastOrdersSnapshot) {
               lastOrdersSnapshot = snapshot;
@@ -1960,7 +2304,8 @@
                 data.requisites_preview || 'Реквизиты не заданы';
             }
             document.getElementById('teamAllFilter').hidden = !data.can_all;
-            var names = { free: 'Свободные', mine: 'Мои', all: 'Все активные' };
+            document.getElementById('clearTeamHistoryBtn').hidden = !(state.teamFilter === 'history' && (data.orders || []).length);
+            var names = { free: 'Свободные', mine: 'Мои', all: 'Все активные', history: 'История' };
             document.querySelectorAll('#teamOrderFilters .seg-btn').forEach(function (b) {
               var key = b.getAttribute('data-filter');
               b.textContent = names[key] + ' · ' + data.counts[key];
@@ -1975,6 +2320,14 @@
           } catch (err) {
             if (!quiet) showToast(err.message, true);
           }
+        }
+
+        function doneOverlay(mode, title, sub) {
+          var ov = document.getElementById('doneOv');
+          ov.classList.toggle('is-open', mode !== 'hide');
+          ov.classList.toggle('is-ok', mode === 'ok');
+          if (title) document.getElementById('doneTitle').textContent = title;
+          document.getElementById('doneSub').textContent = sub || '';
         }
 
         async function submitOrder() {
@@ -1996,6 +2349,7 @@
 
           state.submitting = true;
           syncTelegramBars();
+          doneOverlay('load', 'Оформляю заказ…', 'Секунду');
           try {
             var res = await api('/api/orders', {
               method: 'POST',
@@ -2017,14 +2371,15 @@
             promoInput.value = '';
             document.getElementById('promoNote').textContent = '';
             syncOrderFormUI();
-            showToast(res.message || 'Готово! Скидывай исходники в боте');
+            doneOverlay('ok', 'Заказ оформлен', 'Открываю чат с ботом — там отправишь исходники');
             if (tg && typeof tg.close === 'function' && hasTgNative) {
               loadOrders();
-              window.setTimeout(function () { tg.close(); }, 900);
+              window.setTimeout(function () { tg.close(); }, 1700);
             } else {
-              switchScreen('orders');
+              window.setTimeout(function () { doneOverlay('hide'); switchScreen('orders'); }, 1700);
             }
           } catch (err) {
+            doneOverlay('hide');
             if (err.data && err.data.need_subscribe) {
               if (err.data.channel_url) state.channelUrl = err.data.channel_url;
               var subCard = document.getElementById('subCard');
@@ -2128,9 +2483,8 @@
         document.getElementById('openGuidesBtn').addEventListener('click', function () {
           switchScreen('more', 'guides');
         });
-        document.getElementById('openNewsBtn').addEventListener('click', function () {
-          switchScreen('more', 'news');
-        });
+        document.getElementById('openWorksBtn').addEventListener('click', function () { openLink(state.worksUrl); });
+
         document.getElementById('openChannelBtn').addEventListener('click', function () {
           openLink(state.channelUrl);
         });
@@ -2316,6 +2670,21 @@
           });
         });
 
+        document.getElementById('backupReviewsBtn').addEventListener('click', async function () {
+          try { var r = await api('/api/admin/reviews/backup', { method: 'POST' }); showToast(r.message); }
+          catch (err) { showToast(err.message, true); }
+        });
+        document.getElementById('resetStatsBtn').addEventListener('click', function () {
+          confirmClear('Сбросить статистику?', 'Цифры в отчётах и счётчик заходов обнулятся. Заказы и отзывы останутся.',
+            '/api/admin/stats/reset', function () { loadAdmin(); });
+        });
+        document.getElementById('restartBotBtn').addEventListener('click', function () {
+          openConfirmModal('Перезапустить бота?', 'Бот не работает 5–10 секунд. Заказы, реквизиты и отзывы сохранятся.', async function () {
+            try { var r = await api('/api/admin/restart', { method: 'POST' }); showToast(r.message); }
+            catch (err) { showToast(err.message, true); }
+          });
+        });
+
         modalCancelBtn.addEventListener('click', closeConfirmModal);
         modalConfirmBtn.addEventListener('click', function () {
           var fn = modalConfirmHandler;
@@ -2367,6 +2736,7 @@
           else if (state.subView) return;
           else if (state.tab === 'orders' || (state.tab === 'order' && (state.draft || state.activeOrder))) loadOrders();
           else if (state.tab === 'team') loadTeamData(true);
+          if (state.role !== 'client' && ticks % 15 === 0) loadBootstrap();
         }
         var ticks = 0;
         window.setInterval(function () {
@@ -2387,8 +2757,18 @@
           openLink(state.channelUrl);
         });
         loadBootstrap().then(function () {
-          var go = new URLSearchParams(location.search).get('go');
-          if (go === 'orders') switchScreen('orders');
+          var go = new URLSearchParams(location.search).get('go')
+            || (tg && tg.initDataUnsafe && tg.initDataUnsafe.start_param) || '';
+          if (/^review_\d+$/.test(go)) { openReview(parseInt(go.slice(7), 10)); }
+          else if (go === 'reviews') switchScreen('reviews');
+          else if (go === 'news') switchScreen('news');
+          else if (go === 'team' && state.role !== 'client') switchScreen('team');
+          else if (go === 'admin' && state.role === 'admin') switchScreen('admin');
+          else if (go === 'orders') switchScreen('orders');
+          else if (/^job_\d+$/.test(go || '') && state.role !== 'client') {
+            state.tab = 'team';
+            openJob(parseInt(go.slice(4), 10));
+          }
           else if (go === 'req' && state.role !== 'client') {
             switchScreen('team');
             var reqBtn = document.querySelector('#teamSubNav [data-teamtab="reqs"]');
@@ -2396,6 +2776,7 @@
           }
         });
         loadOrders();
+        window.setTimeout(function () { if (state.pendingReview && !document.getElementById('rvOv').classList.contains('is-open')) openReview(state.pendingReview); }, 900);
         if (document.fonts && document.fonts.ready) document.fonts.ready.then(updateNavIndicator);
       })();
     </script>

@@ -4,6 +4,7 @@
 `core` — это модуль bot.py (передаётся в start), отдельно этот файл не запускают.
 """
 
+import asyncio
 import hashlib
 import hmac
 import html
@@ -41,7 +42,13 @@ SECURITY_HEADERS = {
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
     # встраивать приложение в чужие сайты нельзя (Telegram Web — можно)
-    "Content-Security-Policy": "frame-ancestors 'self' https://web.telegram.org https://*.telegram.org",
+    "Content-Security-Policy": (
+        "default-src 'self'; script-src 'self' 'unsafe-inline' https://telegram.org; "
+        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+        "font-src https://fonts.gstatic.com; img-src 'self' data: blob:; media-src 'self' blob:; "
+        "connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; "
+        "frame-ancestors 'self' https://web.telegram.org https://*.telegram.org"
+    ),
     "Strict-Transport-Security": "max-age=31536000",
     "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
 }
@@ -208,6 +215,7 @@ def create_app(core, bot) -> web.Application:
         if user.id not in core.known_users and len(core.known_users) < 100000:
             core.known_users.add(user.id)
             core.save_state()
+        core.record_visit(user.id)
         if core.is_admin(user):
             role = "admin"
         elif core.is_staff(user):
@@ -225,8 +233,23 @@ def create_app(core, bot) -> web.Application:
             accepting_orders=core.accepting_orders(),
             news=core.news_items,
             guides=guides,
+            works_url=core.REVIEWS_URL,
             active_order=core.user_active.get(user.id),
+            pending_review=pending_review(user.id),
+            free_count=sum(1 for o in core.orders.values()
+                           if o["status"] == "active" and o.get("dev_id") is None)
+            if core.is_staff(user) else 0,
         )
+
+    def has_review(order) -> bool:
+        no = order["no"]
+        return bool(order.get("review")) or no in core.reviews or no in core.deleted_reviews
+
+    def pending_review(user_id):
+        """Последний завершённый заказ клиента без отзыва — по нему просим оценку на весь экран."""
+        found = [o for o in core.orders.values()
+                 if o["user_id"] == user_id and o["status"] == "done" and not has_review(o)]
+        return max(found, key=lambda o: o["no"])["no"] if found else None
 
     def requisites_items(text) -> list:
         """Реквизиты построчно; copy — то, что копируется кнопкой."""
@@ -314,7 +337,7 @@ def create_app(core, bot) -> web.Application:
             "can_cancel": active and core.client_cancel_error(order) is None,
             "is_completed": order["status"] == "done",
             "is_cancelled": order["status"] == "cancelled",
-            "reviewed": bool(order.get("review")),
+            "reviewed": has_review(order),
         }
 
     async def my_orders(request):
@@ -503,22 +526,26 @@ def create_app(core, bot) -> web.Application:
             raise ApiError("Заказ не найден", 404)
         if order["status"] != "done":
             raise ApiError("Оценить можно только завершённый заказ", 409)
-        if order.get("review"):
-            raise ApiError("Оценка уже отправлена", 409)
+        if has_review(order):
+            raise ApiError("Отзыв уже отправлен", 409)
         stars = to_int(data.get("stars"), "оценка")
         if not 1 <= stars <= 5:
             raise ApiError("Выбери от 1 до 5 звёзд")
         comment = clean(data.get("comment"), 300)
-        order["review"] = {
-            "stars": stars, "comment": comment, "ts": core.now_ts(),
-            "name": clean(user.full_name, 40) or "Клиент",
+        record = {
+            "no": order["no"], "user_id": user.id, "stars": stars, "comment": comment,
+            "ts": core.now_ts(), "name": clean(user.full_name, 40) or "Клиент",
+            "username": clean(user.username or "", 40),
         }
+        core.reviews[order["no"]] = record
+        order["review"] = {"stars": stars, "comment": comment, "ts": record["ts"], "name": record["name"]}
+        core.save_reviews()
         core.save_state()
         text = f"отзыв: {'★' * stars}{'☆' * (5 - stars)}"
         if comment:
             text += f" — {core.esc(comment)}"
         await core.log_history(bot, order, text)
-        return ok()
+        return ok(message="Спасибо за отзыв!")
 
     async def clear_my_history(request):
         """Клиент убирает у себя завершённые и отменённые заказы (отзывы остаются)."""
@@ -535,10 +562,7 @@ def create_app(core, bot) -> web.Application:
     # ---------- отзывы ----------
 
     def shown_reviews() -> list:
-        found = [o for o in core.orders.values()
-                 if o.get("review") and not o["review"].get("hidden")]
-        found.sort(key=lambda o: o["review"].get("ts") or o.get("updated", 0), reverse=True)
-        return found
+        return sorted(core.reviews.values(), key=lambda r: r.get("ts") or 0, reverse=True)
 
     async def reviews_list(request):
         user = auth(request)
@@ -546,29 +570,28 @@ def create_app(core, bot) -> web.Application:
         found = shown_reviews()
         is_adm = core.is_admin(user)
         items = []
-        for o in found[offset: offset + 20]:
-            r = o["review"]
+        for r in found[offset: offset + 20]:
             items.append({
-                "id": o["no"],
-                "name": clean(r.get("name") or o.get("client_name") or "Клиент", 40),
-                "stars": int(r.get("stars", 5)),
+                "id": r["no"],
+                "name": clean(r.get("name") or "Клиент", 40),
+                "stars": min(5, max(1, int(r.get("stars", 5)))),
                 "comment": r.get("comment", ""),
-                "date": core.fmt_ts(r.get("ts") or o.get("updated")).split(",")[0].split(" ")[0],
-                "mine": o["user_id"] == user.id,
-                "can_hide": is_adm,
+                "date": core.fmt_ts(r.get("ts")).split(" ")[0],
+                "mine": r.get("user_id") == user.id,
+                "can_delete": is_adm,
             })
         total = len(found)
-        avg = round(sum(int(o["review"].get("stars", 5)) for o in found) / total, 1) if total else 0
-        return ok(items=items, total=total, avg=avg, more=offset + 20 < total)
+        avg = round(sum(int(r.get("stars", 5)) for r in found) / total, 1) if total else 0
+        dist = [sum(1 for r in found if int(r.get("stars", 5)) == n) for n in (5, 4, 3, 2, 1)]
+        return ok(items=items, total=total, avg=avg, dist=dist, more=offset + 20 < total)
 
     async def review_avatar(request):
         """Фото профиля автора отзыва: бот берёт его у Telegram (если человек его не скрыл)."""
         auth(request, limited=False)
-        order = get_order(request)
-        rv = order.get("review")
-        if not rv or rv.get("hidden"):
+        rv = core.reviews.get(to_int(request.match_info["no"], "номер"))
+        if not rv:
             raise ApiError("Нет фото", 404)
-        uid = order["user_id"]
+        uid = rv["user_id"]
         cached = avatar_cache.get(uid)
         if cached and time.monotonic() - cached[0] < 6 * 3600:
             data = cached[1]
@@ -584,7 +607,7 @@ def create_app(core, bot) -> web.Application:
                     await bot.download_file(tg_file.file_path, destination=buffer)
                     data = buffer.getvalue()
             except Exception:
-                logging.warning("Не удалось получить фото для отзыва №%s", order["no"])
+                logging.warning("Не удалось получить фото для отзыва №%s", rv["no"])
             if len(avatar_cache) > 500:
                 avatar_cache.clear()
             avatar_cache[uid] = (time.monotonic(), data)
@@ -595,14 +618,15 @@ def create_app(core, bot) -> web.Application:
             headers={"Cache-Control": "private, max-age=3600"},
         )
 
-    async def review_hide(request):
+    async def review_delete(request):
         admin(request)
-        order = get_order(request)
-        if not order.get("review"):
+        no = to_int(request.match_info["no"], "номер")
+        if no not in core.reviews:
             raise ApiError("Отзыв не найден", 404)
-        order["review"]["hidden"] = True
-        core.save_state()
-        return ok(message="Отзыв скрыт")
+        core.reviews.pop(no, None)
+        core.deleted_reviews.add(no)
+        core.save_reviews()
+        return ok(message="Отзыв удалён")
 
     # ---------- команда ----------
 
@@ -953,15 +977,36 @@ def create_app(core, bot) -> web.Application:
 
     # ---------- админ ----------
 
+    def visit_stats() -> dict:
+        today = core.day_key()
+        days = sorted(core.visits)
+
+        def span(n):
+            keys = days[-n:]
+            users = set()
+            for k in keys:
+                users.update(core.visits[k]["users"])
+            return len(users), sum(core.visits[k]["opens"] for k in keys)
+
+        t = core.visits.get(today, {"users": [], "opens": 0})
+        return {
+            "today": {"people": len(t["users"]), "opens": t["opens"]},
+            "week": dict(zip(("people", "opens"), span(7))),
+            "month": dict(zip(("people", "opens"), span(30))),
+            "started_bot": len(core.known_users),
+            "since": core.fmt_ts(core.stats_base["ts"]) if core.stats_base["ts"] else "",
+        }
+
     def report_tables() -> dict:
-        allo = list(core.orders.values())
+        base = core.stats_base["ts"]
+        allo = [o for o in core.orders.values() if (o.get("created") or 0) >= base]
         now = core.now_ts()
 
         def money(items):
             return sum(core.price_int(o) for o in items)
 
         periods = []
-        for label, days in (("24 часа", 1), ("7 дней", 7), ("30 дней", 30), ("Всё время", None)):
+        for label, days in (("24 часа", 1), ("7 дней", 7), ("30 дней", 30), ("С сброса" if core.stats_base["ts"] else "Всё время", None)):
             def recent(o, field):
                 return days is None or now - o.get(field, 0) <= days * 86400
 
@@ -1024,6 +1069,7 @@ def create_app(core, bot) -> web.Application:
                 {"label": "Сумма выданных",
                  "value": f"{money([o for o in allo if o['status'] == 'done'])} ₽"},
                 {"label": "Запускали бота", "value": len(core.known_users)},
+                {"label": "Отзывов", "value": len(core.reviews)},
             ],
             "periods": periods,
             "tariffs": tariffs,
@@ -1080,6 +1126,7 @@ def create_app(core, bot) -> web.Application:
             devs=devs,
             promos=promo_list(),
             banned=sorted(core.banned),
+            visits=visit_stats(),
         )
 
     async def admin_clear_history(request):
@@ -1104,6 +1151,41 @@ def create_app(core, bot) -> web.Application:
             logging.exception("Не удалось отправить CSV")
             raise ApiError("Не получилось отправить файл. Напиши боту /start и повтори") from None
         return ok(message="CSV-файл отправлен тебе в чат с ботом")
+
+    async def stats_reset(request):
+        """Сбрасывает цифры в отчётах и счётчик заходов. Сами заказы и отзывы не удаляются."""
+        user = admin(request)
+        if not core.is_owner(user.id):
+            raise ApiError("Сбросить статистику может только владелец", 403)
+        core.stats_base["ts"] = core.now_ts()
+        core.visits.clear()
+        core.save_state(durable=True)
+        return ok(message="Статистика сброшена. Заказы и отзывы остались на месте")
+
+    async def reviews_backup(request):
+        """Присылает админу файл со всеми отзывами — копия на случай переезда бота."""
+        user = admin(request)
+        if not core.ping_allowed("app_rbackup", user.id, 10):
+            raise ApiError("Файл уже отправлен — подожди несколько секунд", 429)
+        core.save_reviews()
+        data = json.dumps({"reviews": list(core.reviews.values()), "deleted": sorted(core.deleted_reviews)},
+                          ensure_ascii=False, indent=1).encode()
+        try:
+            await bot.send_document(
+                user.id, core.BufferedInputFile(data, filename="reviews.json"),
+                caption="Копия отзывов. Чтобы вернуть: положи файл в папку данных бота как reviews.json.seed",
+            )
+        except Exception:
+            raise ApiError("Не получилось отправить файл. Напиши боту /start и повтори") from None
+        return ok(message=f"Копия отзывов ({len(core.reviews)}) отправлена тебе в чат с ботом")
+
+    async def restart_bot(request):
+        """Перезапуск бота кнопкой из приложения: данные сохраняются, заказы и отзывы остаются."""
+        user = admin(request)
+        if not core.is_owner(user.id):
+            raise ApiError("Перезапустить бота может только владелец", 403)
+        asyncio.get_running_loop().call_later(1.5, core.restart_process)
+        return ok(message="Перезапускаю бота — через несколько секунд всё снова заработает")
 
     async def toggle_accepting(request):
         admin(request)
@@ -1213,7 +1295,7 @@ def create_app(core, bot) -> web.Application:
     app.router.add_post("/api/orders/{no}/review", review)
     app.router.add_get("/api/reviews", reviews_list)
     app.router.add_get("/api/reviews/{no}/avatar", review_avatar)
-    app.router.add_post("/api/reviews/{no}/hide", review_hide)
+    app.router.add_delete("/api/reviews/{no}", review_delete)
     app.router.add_post("/api/orders/{no}/contact", contact)
     app.router.add_get("/api/orders/{no}/preview", preview)
     app.router.add_post("/api/promo/check", promo_check)
@@ -1225,6 +1307,9 @@ def create_app(core, bot) -> web.Application:
     app.router.add_get("/api/admin/report", report)
     app.router.add_post("/api/admin/history/clear", admin_clear_history)
     app.router.add_post("/api/admin/export", export_csv)
+    app.router.add_post("/api/admin/stats/reset", stats_reset)
+    app.router.add_post("/api/admin/reviews/backup", reviews_backup)
+    app.router.add_post("/api/admin/restart", restart_bot)
     app.router.add_post("/api/admin/accepting", toggle_accepting)
     app.router.add_post("/api/admin/ban", ban)
     app.router.add_post("/api/admin/unban", unban)

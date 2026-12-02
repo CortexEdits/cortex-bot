@@ -172,6 +172,8 @@ MAX_CANCELS_PER_DAY = 5  # после стольких отмен за сутк�
 # На Bothost при обновлении сохраняется только папка /app/data — кладём заказы туда.
 DATA_DIR = os.getenv("DATA_DIR") or ("/app/data" if os.path.isdir("/app/data") else "")
 STATE_FILE = os.getenv("STATE_FILE") or os.path.join(DATA_DIR, "bot_state.json")
+# Отзывы — отдельный файл рядом с состоянием: обновление кода или сброс заказов их не трогает
+REVIEWS_FILE = os.getenv("REVIEWS_FILE") or os.path.join(DATA_DIR, "reviews.json")
 
 TZ = timezone(timedelta(hours=3))  # время в «Моих заказах» — по Москве
 
@@ -212,16 +214,18 @@ banned = set()  # забаненные пользователи
 known_users = set()  # все, кто запускал бота (для рассылки)
 extra_devs = []  # исполнители, добавленные админом из бота
 bot_flags = {"accepting": True}  # приём заказов (админ может поставить на паузу)
-settings_wait = {}  # {user_id: {"kind": ...}} — ждём ответ в настройках
-broadcast_pending = {}  # {admin_id: текст} — рассылка ждёт подтверждения
 bg_tasks = set()  # фоновые задачи (чтобы их не собрал сборщик мусора)
 bot_info = {"username": None, "settings_migrated": False, "old_intro": None}
 service_topics = {}  # {"history": thread_id, "notes": thread_id} — служебные темы
-req_pending = {}  # {user_id: текст} — реквизиты прошли проверку и ждут «Сохранить»
 panel_locks = {}  # {order_no: Lock} — чтобы панель заказа не дублировалась
 news_items = []  # новости и акции для мини-приложения (новые — первыми)
 order_locks = {}  # {order_no: Lock} — действия над одним заказом идут по очереди
 submitting = set()  # клиенты, чей заказ прямо сейчас создаётся
+reviews = {}  # {order_no: {...}} — отзывы лежат отдельно от заказов и не теряются
+deleted_reviews = set()  # номера заказов, чьи отзывы удалил админ (чтобы не вернулись)
+visits = {}  # {"ГГГГ-ММ-ДД": {"users": [id, ...], "opens": N}} — заходы в приложение
+stats_base = {"ts": 0.0}  # статистика считается с этого момента (админ может сбросить)
+visits_dirty = {"v": False}
 promos = {}  # {КОД: {"percent", "max_uses", "used", "users"}} — промокоды (создаёт админ в приложении)
 
 router = Router()
@@ -303,6 +307,8 @@ def save_state(durable: bool = False) -> bool:
         "accepting": bool(bot_flags.get("accepting", True)),
         "news": news_items,
         "promos": promos,
+        "visits": visits,
+        "stats_base": stats_base["ts"],
     }
     tmp_path = STATE_FILE + ".tmp"
     try:
@@ -322,6 +328,89 @@ def save_state(durable: bool = False) -> bool:
     except OSError:
         logging.exception("Не удалось сохранить состояние в %s", STATE_FILE)
         return False
+
+
+def save_reviews() -> bool:
+    """Отзывы пишутся в свой файл; прежняя копия остаётся как .bak."""
+    data = {"reviews": list(reviews.values()), "deleted": sorted(deleted_reviews)}
+    tmp = REVIEWS_FILE + ".tmp"
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(REVIEWS_FILE)), exist_ok=True)
+        if os.path.isfile(REVIEWS_FILE):
+            shutil.copy2(REVIEWS_FILE, REVIEWS_FILE + ".bak")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, REVIEWS_FILE)
+        return True
+    except OSError:
+        logging.exception("Не удалось сохранить отзывы в %s", REVIEWS_FILE)
+        return False
+
+
+def load_reviews():
+    """Читает отзывы (при порче — из .bak) и подтягивает отзывы из старых заказов."""
+    data = None
+    for path in (REVIEWS_FILE, REVIEWS_FILE + ".bak", REVIEWS_FILE + ".seed"):
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+            break
+        except FileNotFoundError:
+            continue
+        except Exception:
+            logging.exception("Файл отзывов %s повреждён, пробую копию", path)
+    reviews.clear()
+    deleted_reviews.clear()
+    if isinstance(data, dict):
+        deleted_reviews.update(int(x) for x in data.get("deleted") or [])
+        for r in data.get("reviews") or []:
+            try:
+                reviews[int(r["no"])] = r
+            except (KeyError, TypeError, ValueError):
+                continue
+    added = 0
+    for no, o in orders.items():  # старые отзывы, оставленные до появления отдельного файла
+        r = o.get("review")
+        if r and no not in reviews and no not in deleted_reviews:
+            reviews[no] = {
+                "no": no, "user_id": o["user_id"], "name": r.get("name") or o.get("client_name") or "Клиент",
+                "username": o.get("client_username") or "", "stars": int(r.get("stars", 5)),
+                "comment": r.get("comment", ""), "ts": r.get("ts") or o.get("updated", 0),
+            }
+            added += 1
+    if added or (data is None and reviews):
+        save_reviews()
+    logging.info("Отзывов загружено: %d", len(reviews))
+
+
+def day_key(ts=None) -> str:
+    return datetime.fromtimestamp(ts or now_ts(), TZ).strftime("%Y-%m-%d")
+
+
+def record_visit(uid: int):
+    """Считает заход в приложение: уникальных людей и открытий за день."""
+    key = day_key()
+    day = visits.setdefault(key, {"users": [], "opens": 0})
+    day["opens"] += 1
+    if uid not in day["users"] and len(day["users"]) < 50000:
+        day["users"].append(uid)
+        save_state()
+    else:
+        visits_dirty["v"] = True
+    if len(visits) > 120:
+        for old in sorted(visits)[:-120]:
+            visits.pop(old, None)
+
+
+def restart_process():
+    """Перезапуск бота: сохраняем всё и запускаем тот же процесс заново."""
+    save_state(durable=True)
+    save_reviews()
+    logging.warning("Перезапуск по команде админа")
+    os.execv(sys.executable, [sys.executable] + sys.argv)
 
 
 def requisites_on_disk(uid: int):
@@ -372,6 +461,9 @@ def load_state():
     news_items[:] = data.get("news") or []
     promos.clear()
     promos.update(data.get("promos") or {})
+    visits.clear()
+    visits.update(data.get("visits") or {})
+    stats_base["ts"] = float(data.get("stats_base") or 0)
     for d in data.get("devs") or []:
         d = int(d)
         if d not in extra_devs:
@@ -804,6 +896,17 @@ MINIAPP_SHORT = os.getenv("MINIAPP_SHORT", "").strip().strip("/")  # корот�
 MINIAPP_DIRECT = os.getenv("MINIAPP_DIRECT", "1") != "0"  # 0 — открывать через чат с ботом
 
 
+def app_direct_link(go: str = ""):
+    """Ссылка, открывающая приложение прямо из чата или группы (кнопки web_app в группах запрещены)."""
+    username = bot_info.get("username")
+    if not (WEBAPP_URL and username):
+        return None
+    base = f"https://t.me/{username}/{MINIAPP_SHORT}" if MINIAPP_SHORT else f"https://t.me/{username}"
+    if not MINIAPP_DIRECT and not MINIAPP_SHORT:
+        return f"https://t.me/{username}?start=app_{go}" if go else f"https://t.me/{username}"
+    return f"{base}?startapp={go}" if go else base
+
+
 def job_link(order):
     """Ссылка, которая открывает заказ в приложении сразу, без захода в бота."""
     username = bot_info.get("username")
@@ -905,17 +1008,20 @@ def main_menu_text(user_id: int) -> str:
 
 def main_menu_kb(user_id: int):
     orders_label = "📦 Заказы" + (" • 1" if user_id in user_active else "")
-    rows = [
-        [order_app_btn()],
-        [
-            app_btn(orders_label, "orders") if WEBAPP_URL else btn(orders_label, "menu_orders"),
-            btn("🛠 Поддержка", "menu_profile"),
-        ],
-        [btn("⭐ Отзывы и работы", url=REVIEWS_URL)],
-        [btn("🔒 Приватный канал", "menu_private")],
-    ]
-    if is_dev_id(user_id):
-        rows.append([btn("⚙️ Настройки", "menu_settings")])
+    if WEBAPP_URL:
+        rows = [
+            [order_app_btn()],
+            [app_btn(orders_label, "orders"), app_btn("⭐ Отзывы и работы", "reviews")],
+            [app_btn("📰 Новости и акции", "news"), btn("🛠 Поддержка", "menu_profile")],
+        ]
+        if is_dev_id(user_id):
+            rows.append([app_btn("🛠 Рабочая панель", "team", style="primary")])
+    else:
+        rows = [
+            [order_app_btn()],
+            [btn(orders_label, "menu_orders"), btn("🛠 Поддержка", "menu_profile")],
+            [btn("⭐ Отзывы и работы", url=REVIEWS_URL)],
+        ]
     return kb(rows)
 
 
@@ -977,6 +1083,8 @@ def client_status_kb(order):
     if order["status"] == "active" and stage <= 3:
         rows.append([btn("❌ Отменить", f"c_cancel_{no}", style="danger")])
     return kb(rows)
+
+
 
 
 def orders_screen(user_id: int):
@@ -1091,24 +1199,6 @@ async def show_main_menu(bot: Bot, chat_id: int):
 
 ADMIN_USERNAME = "vovkalolk"
 
-S_REQ = "💳 Реквизиты"
-S_MY = "📋 Мои заказы"
-S_STAT = "📊 Моя статистика"
-S_ADMIN = "🛡 Админ-панель"
-S_CLOSE = "✖ Закрыть панель"
-A_STAT = "📊 Статистика"
-A_ACTIVE = "🗂 Все активные"
-A_PAUSE = "⏸ Пауза приёма"
-A_OPEN = "▶️ Открыть приём"
-A_CAST = "📢 Рассылка"
-A_DEVS = "👥 Исполнители"
-A_BANS = "🚫 Баны"
-A_CSV = "📥 Экспорт CSV"
-A_BACK = "⬅️ Назад"
-CANCEL_INPUT = "✖ Отмена"
-
-DEV_LABELS = {S_REQ, S_MY, S_STAT, S_ADMIN, S_CLOSE}
-ADMIN_LABELS = {A_STAT, A_ACTIVE, A_PAUSE, A_OPEN, A_CAST, A_DEVS, A_BANS, A_CSV, A_BACK}
 MAX_BROADCAST_LEN = 1000
 
 
@@ -1161,59 +1251,14 @@ def price_int(order) -> int:
         return 0
 
 
-def settings_reply_kb(user):
-    row2 = [kbtn(S_STAT)]
-    if is_admin(user):
-        row2.append(kbtn(S_ADMIN, "primary"))
-    return ReplyKeyboardMarkup(
-        keyboard=[[kbtn(S_REQ), kbtn(S_MY)], row2, [kbtn(S_CLOSE, "danger")]],
-        resize_keyboard=True,
-        input_field_placeholder="⚙️ Настройки",
-    )
 
 
-def admin_reply_kb():
-    toggle = A_PAUSE if accepting_orders() else A_OPEN
-    return ReplyKeyboardMarkup(
-        keyboard=[
-            [kbtn(A_STAT), kbtn(A_ACTIVE)],
-            [kbtn(toggle), kbtn(A_CAST)],
-            [kbtn(A_DEVS), kbtn(A_BANS)],
-            [kbtn(A_CSV), kbtn(A_BACK)],
-        ],
-        resize_keyboard=True,
-        input_field_placeholder="🛡 Админ-панель",
-    )
 
 
-def cancel_input_kb():
-    return ReplyKeyboardMarkup(
-        keyboard=[[kbtn(CANCEL_INPUT, "danger")]],
-        resize_keyboard=True,
-        input_field_placeholder="Пришли ответ или нажми «Отмена»",
-    )
 
 
-async def send_settings_panel(bot: Bot, user, note: str = ""):
-    text = "⚙️ <b>Настройки</b>"
-    if is_admin(user):
-        text += "  ·  🛡 админ"
-    text += "\n<i>Панель открыта внизу 👇</i>"
-    if note:
-        text = f"{note}\n\n{text}"
-    await bot.send_message(
-        user.id, text, reply_markup=settings_reply_kb(user), parse_mode="HTML"
-    )
 
 
-async def send_admin_panel(bot: Bot, uid: int):
-    state = "🟢 приём заказов открыт" if accepting_orders() else "⏸ приём заказов на паузе"
-    await bot.send_message(
-        uid,
-        f"🛡 <b>Админ-панель</b>\n<i>{state}</i>",
-        reply_markup=admin_reply_kb(),
-        parse_mode="HTML",
-    )
 
 
 # ---------- реквизиты: проверка ----------
@@ -1360,106 +1405,16 @@ def requisites_link_kb():
     ]])
 
 
-async def show_requisites(bot: Bot, uid: int):
-    """Реквизиты теперь меняются только в мини-приложении."""
-    text = (
-        "💳 <b>Реквизиты — в приложении</b>\n"
-        "<i>Открой «Команда» → «Реквизиты», сохрани их там — бот сам отправит клиенту "
-        "вместе с превью.</i>"
-    )
-    markup = kb([[app_btn("💳 Открыть реквизиты", "req", style="primary")]]) if WEBAPP_URL else None
-    await bot.send_message(uid, text, reply_markup=markup, parse_mode="HTML")
 
 
 # ---------- заказы и статистика исполнителя ----------
-async def show_my_orders(bot: Bot, uid: int):
-    active = [o for o in orders.values() if o["status"] == "active"]
-    mine = [o for o in active if o.get("dev_id") == uid]
-    free = [o for o in active if o.get("dev_id") is None]
-
-    def line(o):
-        return (
-            f"▪️ <a href=\"{topic_link(o['thread_id'])}\">№{o['no']}</a>"
-            f" · {esc(str(o['price']))} ₽ · {SHORT_STEPS[o['stage']]}"
-        )
-
-    lines = ["📋 <b>Мои заказы</b>\n"]
-    lines += [line(o) for o in mine[:15]] or ["<i>Активных нет</i>"]
-    lines.append("\n🟢 <b>Свободные</b>")
-    lines += [line(o) for o in free[:15]] or ["<i>Свободных нет</i>"]
-    await bot.send_message(
-        uid, "\n".join(lines), parse_mode="HTML", disable_web_page_preview=True
-    )
 
 
-async def show_my_stats(bot: Bot, uid: int):
-    now = now_ts()
-    done = [o for o in orders.values() if o.get("dev_id") == uid and o["status"] == "done"]
-    week = [o for o in done if now - o.get("updated", 0) <= 7 * 86400]
-    work = [
-        o for o in orders.values() if o["status"] == "active" and o.get("dev_id") == uid
-    ]
-    text = (
-        "📊 <b>Моя статистика</b>\n\n"
-        f"✅ Выдано всего: <b>{len(done)}</b> · {sum(price_int(o) for o in done)} ₽\n"
-        f"🗓 За 7 дней: <b>{len(week)}</b> · {sum(price_int(o) for o in week)} ₽\n"
-        f"🔧 Сейчас в работе: <b>{len(work)}</b>"
-    )
-    await bot.send_message(uid, text, parse_mode="HTML")
 
 
 # ---------- админ: статистика, список, экспорт ----------
-async def show_admin_stats(bot: Bot, uid: int):
-    now = now_ts()
-    allo = list(orders.values())
-    done = [o for o in allo if o["status"] == "done"]
-    cancelled = [o for o in allo if o["status"] == "cancelled"]
-    active = [o for o in allo if o["status"] == "active"]
-
-    def new_since(days):
-        return len([o for o in allo if now - o.get("created", 0) <= days * 86400])
-
-    top = {}
-    for o in done:
-        name = o.get("dev_name") or "—"
-        top[name] = top.get(name, 0) + 1
-    top_lines = [
-        f"▪️ {esc(n)} — {c}" for n, c in sorted(top.items(), key=lambda x: -x[1])[:5]
-    ] or ["<i>пока нет</i>"]
-    text = (
-        "📊 <b>Статистика</b>\n\n"
-        f"📦 Всего заказов: <b>{len(allo)}</b>\n"
-        f"🟢 Активных: <b>{len(active)}</b> · ✅ выдано: <b>{len(done)}</b>"
-        f" · ✖ отменено: <b>{len(cancelled)}</b>\n"
-        f"💰 Выручка (выдано): <b>{sum(price_int(o) for o in done)} ₽</b>\n\n"
-        f"🆕 Новых: сутки <b>{new_since(1)}</b> · неделя <b>{new_since(7)}</b>"
-        f" · месяц <b>{new_since(30)}</b>\n"
-        f"👥 Клиентов в заказах: <b>{len({o['user_id'] for o in allo})}</b>"
-        f" · запускали бота: <b>{len(known_users)}</b>\n"
-        f"🚫 В бане: <b>{len(banned)}</b>\n\n"
-        "🏆 <b>Топ исполнителей</b>\n" + "\n".join(top_lines)
-    )
-    await bot.send_message(uid, text, parse_mode="HTML")
 
 
-async def show_admin_active(bot: Bot, uid: int):
-    active = sorted(
-        (o for o in orders.values() if o["status"] == "active"), key=lambda o: o["created"]
-    )
-    lines = [f"🗂 <b>Активные заказы ({len(active)})</b>\n"]
-    for o in active[:25]:
-        dev = esc(o.get("dev_name") or "свободен")
-        lines.append(
-            f"▪️ <a href=\"{topic_link(o['thread_id'])}\">№{o['no']}</a>"
-            f" · {esc(str(o['price']))} ₽ · {SHORT_STEPS[o['stage']]} · {dev}"
-        )
-    if not active:
-        lines.append("<i>Активных заказов нет</i>")
-    elif len(active) > 25:
-        lines.append(f"… и ещё {len(active) - 25}")
-    await bot.send_message(
-        uid, "\n".join(lines), parse_mode="HTML", disable_web_page_preview=True
-    )
 
 
 def csv_safe(value) -> str:
@@ -1517,29 +1472,9 @@ async def send_orders_csv(bot: Bot, uid: int):
 
 
 # ---------- админ: исполнители ----------
-async def show_devs(bot: Bot, uid: int):
-    lines = [f"👥 <b>Исполнители ({len(DEV_IDS)})</b>\n"]
-    rows = []
-    for d in DEV_IDS:
-        name = await get_dev_name(bot, d)
-        crown = " 👑" if d == OWNER_ID else ""
-        lines.append(f"▪️ {esc(name)}{crown} · <code>{d}</code>")
-        if d in extra_devs:
-            rows.append([btn(f"➖ {name}", f"adm_devrm_{d}", style="danger")])
-    admins = sorted(admin_ids | ENV_ADMIN_IDS)
-    lines.append(
-        "\n🛡 <b>Админы:</b> " + (", ".join(f"<code>{a}</code>" for a in admins) or "—")
-    )
-    rows.append([btn("➕ Добавить исполнителя", "adm_devadd", style="success")])
-    await bot.send_message(uid, "\n".join(lines), reply_markup=kb(rows), parse_mode="HTML")
 
 
 # ---------- админ: баны ----------
-async def show_bans(bot: Bot, uid: int):
-    rows = [[btn(f"🔓 Разбанить {b}", f"adm_unban_{b}")] for b in sorted(banned)[:20]]
-    rows.append([btn("➕ Забанить по ID", "adm_banadd", style="danger")])
-    text = f"🚫 <b>Баны ({len(banned)})</b>\n<i>Забаненные не могут пользоваться ботом.</i>"
-    await bot.send_message(uid, text, reply_markup=kb(rows), parse_mode="HTML")
 
 
 # ---------- рассылка ----------
@@ -1568,356 +1503,39 @@ async def run_broadcast(bot: Bot, admin_id: int, text: str):
 
 
 # ---------- обработчики ----------
-def settings_filter(m: Message) -> bool:
-    user = m.from_user
-    if user is None or not m.text:
-        return False
-    if m.text in ADMIN_LABELS:
-        return is_admin(user)
-    if m.text in DEV_LABELS:
-        return is_staff(user)
-    return False
 
 
-@router.message(Command("settings"), F.chat.type == "private")
-async def cmd_settings(message: Message, bot: Bot):
-    if is_staff(message.from_user):
-        settings_wait.pop(message.from_user.id, None)
-        await send_settings_panel(bot, message.from_user)
 
 
-@router.callback_query(F.data == "menu_settings")
-async def cb_menu_settings(callback: CallbackQuery, bot: Bot):
-    if not is_staff(callback.from_user):
-        await callback.answer("Нет доступа", show_alert=True)
-        return
-    await callback.answer()
-    settings_wait.pop(callback.from_user.id, None)
-    await send_settings_panel(bot, callback.from_user)
 
 
-@router.message(F.chat.type == "private", settings_filter)
-async def settings_buttons(message: Message, bot: Bot):
-    user, text, uid = message.from_user, message.text, message.from_user.id
-    settings_wait.pop(uid, None)  # переход по меню отменяет незаконченный ввод
-    req_pending.pop(uid, None)
-
-    if text == S_REQ:
-        await show_requisites(bot, uid)
-    elif text == S_MY:
-        await show_my_orders(bot, uid)
-    elif text == S_STAT:
-        await show_my_stats(bot, uid)
-    elif text == S_ADMIN:
-        await send_admin_panel(bot, uid)
-    elif text == S_CLOSE:
-        await bot.send_message(uid, "Панель закрыта. Открыть снова — /settings", reply_markup=ReplyKeyboardRemove())
-    elif text == A_BACK:
-        await send_settings_panel(bot, user)
-    elif text == A_STAT:
-        await show_admin_stats(bot, uid)
-    elif text == A_ACTIVE:
-        await show_admin_active(bot, uid)
-    elif text in (A_PAUSE, A_OPEN):
-        bot_flags["accepting"] = text == A_OPEN
-        save_state()
-        await send_admin_panel(bot, uid)
-    elif text == A_CAST:
-        settings_wait[uid] = {"kind": "cast"}
-        await message.answer(
-            f"📢 Пришли текст рассылки (до {MAX_BROADCAST_LEN} символов).\n"
-            f"Получат все, кто запускал бота: <b>{len(known_users - banned)}</b>.",
-            reply_markup=cancel_input_kb(),
-            parse_mode="HTML",
-        )
-    elif text == A_DEVS:
-        await show_devs(bot, uid)
-    elif text == A_BANS:
-        await show_bans(bot, uid)
-    elif text == A_CSV:
-        await send_orders_csv(bot, uid)
 
 
-@router.message(
-    F.chat.type == "private",
-    lambda m: m.from_user is not None
-    and m.from_user.id in settings_wait
-    and not (m.text or "").startswith("/"),
-)
-async def settings_input(message: Message, bot: Bot):
-    user = message.from_user
-    uid = user.id
-    wait = settings_wait.get(uid)
-    text = (message.text or "").strip()
-    if not is_staff(user):  # доступ могли отобрать, пока шёл ввод
-        settings_wait.pop(uid, None)
-        req_pending.pop(uid, None)
-        return
-
-    if text == CANCEL_INPUT:
-        settings_wait.pop(uid, None)
-        req_pending.pop(uid, None)
-        await send_settings_panel(bot, user, note="↩️ Отменено")
-        return
-    if not text:
-        await message.answer("Пришли ответ текстом или нажми «Отмена».")
-        return
-
-    kind = wait["kind"]
-    if kind == "req":
-        errors, warnings, found = check_requisites(text)
-        if errors:
-            await message.answer(
-                "⚠️ <b>Не сохранил — проверь реквизиты:</b>\n"
-                + "\n".join(f"▪️ {e}" for e in errors)
-                + "\n\n<i>Пришли исправленный вариант или нажми «Отмена».</i>",
-                parse_mode="HTML",
-            )
-            return
-        req_pending[uid] = text
-        lines = ["💳 <b>Так увидит клиент</b>", ""]
-        lines += requisites_lines(text)
-        lines += [""]
-        lines += [f"⚠️ {w}" for w in warnings]
-        lines += ["<i>Нажми на номер — он копируется отдельно.</i>", "Сохранить?"]
-        await message.answer(
-            "\n".join(lines),
-            reply_markup=kb([[
-                btn("✅ Сохранить", "set_req_ok", style="success"),
-                btn("✏️ Ввести заново", "set_req_redo"),
-            ]]),
-            parse_mode="HTML",
-        )
-        return
-
-    if not is_admin(user):  # дальше — только админские режимы
-        settings_wait.pop(uid, None)
-        return
-
-    if kind == "cast":
-        if len(text) > MAX_BROADCAST_LEN:
-            await message.answer(f"Слишком длинно — до {MAX_BROADCAST_LEN} символов.")
-            return
-        settings_wait.pop(uid, None)
-        broadcast_pending[uid] = text
-        count = len(known_users - banned - {uid})
-        await message.answer(
-            f"📢 <b>Предпросмотр</b>\n\n{esc(text)}\n\nОтправить <b>{count}</b> получателям?",
-            reply_markup=kb([[
-                btn(f"✅ Отправить ({count})", "adm_castgo", style="success"),
-                btn("✖ Отмена", "adm_castno", style="danger"),
-            ]]),
-            parse_mode="HTML",
-        )
-        return
-
-    if kind in ("adddev", "ban"):
-        if not text.isdigit() or not (5 <= len(text) <= 15):
-            await message.answer("Нужен числовой ID (например 123456789). Попробуй ещё раз.")
-            return
-        target = int(text)
-        settings_wait.pop(uid, None)
-        if kind == "adddev":
-            if target in DEV_IDS:
-                note = "Он уже исполнитель"
-            else:
-                DEV_IDS.append(target)
-                extra_devs.append(target)
-                save_state()
-                note = f"✅ Исполнитель <code>{target}</code> добавлен"
-            await send_admin_panel(bot, uid)
-            await message.answer(note, parse_mode="HTML")
-            await show_devs(bot, uid)
-        else:
-            if is_dev_id(target) or target == uid:
-                note = "⛔ Исполнителей и админа банить нельзя"
-            else:
-                banned.add(target)
-                save_state()
-                note = f"🚫 <code>{target}</code> забанен"
-            await send_admin_panel(bot, uid)
-            await message.answer(note, parse_mode="HTML")
-            await show_bans(bot, uid)
 
 
 # --- кнопки под сообщениями настроек ---
-async def ask_requisites(bot: Bot, uid: int):
-    settings_wait.pop(uid, None)
-    req_pending.pop(uid, None)
-    await show_requisites(bot, uid)
 
 
-@router.callback_query(F.data == "set_req_edit")
-async def cb_req_edit(callback: CallbackQuery, bot: Bot):
-    if not is_staff(callback.from_user):
-        await callback.answer("Нет доступа", show_alert=True)
-        return
-    await callback.answer()
-    await ask_requisites(bot, callback.from_user.id)
 
 
-@router.callback_query(F.data == "set_req_ok")
-async def cb_req_ok(callback: CallbackQuery, bot: Bot):
-    if not is_staff(callback.from_user):
-        await callback.answer("Нет доступа", show_alert=True)
-        return
-    uid = callback.from_user.id
-    text = req_pending.pop(uid, None)
-    if not text:
-        await callback.answer("Это устарело — пришли реквизиты заново", show_alert=True)
-        return
-    settings_wait.pop(uid, None)
-    dev_requisites[uid] = text
-    # Сохраняем и сразу перечитываем файл: убеждаемся, что реквизиты правда на диске
-    saved_ok = save_state(durable=True) and requisites_on_disk(uid) == text
-    await callback.answer(
-        "Сохранено ✅" if saved_ok else "⚠️ Сохранено только в памяти",
-        show_alert=not saved_ok,
-    )
-    await safe_delete(callback.message)
-    note = (
-        "✅ Реквизиты сохранены"
-        if saved_ok
-        else "⚠️ <b>Реквизиты работают, но на диск не записались</b> — после перезапуска бота"
-        " пропадут. Проверь, что у бота есть право писать в файл состояния и что диск не временный."
-    )
-    await send_settings_panel(bot, callback.from_user, note=note)
-    await show_requisites(bot, uid)
 
 
-@router.callback_query(F.data == "set_req_redo")
-async def cb_req_redo(callback: CallbackQuery, bot: Bot):
-    if not is_staff(callback.from_user):
-        await callback.answer("Нет доступа", show_alert=True)
-        return
-    await callback.answer()
-    await safe_delete(callback.message)
-    await ask_requisites(bot, callback.from_user.id)
 
 
-@router.callback_query(F.data == "set_req_del")
-async def cb_req_del(callback: CallbackQuery, bot: Bot):
-    if not is_staff(callback.from_user):
-        await callback.answer("Нет доступа", show_alert=True)
-        return
-    dev_requisites.pop(callback.from_user.id, None)
-    save_state()
-    await callback.answer("Реквизиты удалены")
-    try:
-        await callback.message.delete()
-    except Exception:
-        pass
-    await show_requisites(bot, callback.from_user.id)
 
 
-async def admin_cb_guard(callback: CallbackQuery) -> bool:
-    if not is_admin(callback.from_user):
-        await callback.answer("Нет доступа", show_alert=True)
-        return False
-    return True
 
 
-@router.callback_query(F.data == "adm_castgo")
-async def cb_cast_go(callback: CallbackQuery, bot: Bot):
-    if not await admin_cb_guard(callback):
-        return
-    text = broadcast_pending.pop(callback.from_user.id, None)
-    if not text:
-        await callback.answer("Рассылка устарела", show_alert=True)
-        return
-    await callback.answer("Запускаю…")
-    try:
-        await callback.message.edit_reply_markup(reply_markup=None)
-    except Exception:
-        pass
-    task = asyncio.create_task(run_broadcast(bot, callback.from_user.id, text))
-    bg_tasks.add(task)
-    task.add_done_callback(bg_tasks.discard)
 
 
-@router.callback_query(F.data == "adm_castno")
-async def cb_cast_no(callback: CallbackQuery):
-    if not await admin_cb_guard(callback):
-        return
-    broadcast_pending.pop(callback.from_user.id, None)
-    await callback.answer("Отменено")
-    try:
-        await callback.message.delete()
-    except Exception:
-        pass
 
 
-@router.callback_query(F.data == "adm_devadd")
-async def cb_dev_add(callback: CallbackQuery, bot: Bot):
-    if not await admin_cb_guard(callback):
-        return
-    await callback.answer()
-    settings_wait[callback.from_user.id] = {"kind": "adddev"}
-    await bot.send_message(
-        callback.from_user.id,
-        "👥 Пришли <b>числовой ID</b> нового исполнителя.\n"
-        "<i>Узнать ID можно у бота @userinfobot.</i>",
-        reply_markup=cancel_input_kb(),
-        parse_mode="HTML",
-    )
 
 
-@router.callback_query(F.data.startswith("adm_devrm_"))
-async def cb_dev_rm(callback: CallbackQuery, bot: Bot):
-    if not await admin_cb_guard(callback):
-        return
-    target = int(callback.data.split("_")[2])
-    if target == OWNER_ID or target not in extra_devs:
-        await callback.answer("Этого исполнителя убрать нельзя", show_alert=True)
-        return
-    busy = [o for o in orders.values() if o["status"] == "active" and o.get("dev_id") == target]
-    if busy:
-        await callback.answer(
-            f"У него активных заказов: {len(busy)}. Сначала передай их.", show_alert=True
-        )
-        return
-    extra_devs.remove(target)
-    if target in DEV_IDS:
-        DEV_IDS.remove(target)
-    dev_names.pop(target, None)
-    dev_requisites.pop(target, None)  # чужие реквизиты не храним
-    save_state()
-    await callback.answer("Исполнитель убран")
-    try:
-        await callback.message.delete()
-    except Exception:
-        pass
-    await show_devs(bot, callback.from_user.id)
 
 
-@router.callback_query(F.data == "adm_banadd")
-async def cb_ban_add(callback: CallbackQuery, bot: Bot):
-    if not await admin_cb_guard(callback):
-        return
-    await callback.answer()
-    settings_wait[callback.from_user.id] = {"kind": "ban"}
-    await bot.send_message(
-        callback.from_user.id,
-        "🚫 Пришли <b>числовой ID</b> пользователя, которого нужно забанить.\n"
-        "<i>ID клиента есть в карточке заказа и в истории.</i>",
-        reply_markup=cancel_input_kb(),
-        parse_mode="HTML",
-    )
 
 
-@router.callback_query(F.data.startswith("adm_unban_"))
-async def cb_unban(callback: CallbackQuery, bot: Bot):
-    if not await admin_cb_guard(callback):
-        return
-    target = int(callback.data.split("_")[2])
-    banned.discard(target)
-    save_state()
-    await callback.answer("Разбанен")
-    try:
-        await callback.message.delete()
-    except Exception:
-        pass
-    await show_bans(bot, callback.from_user.id)
 
 
 
@@ -1929,10 +1547,9 @@ async def cmd_start(message: Message, bot: Bot):
     is_admin(message.from_user)  # привязывает админа при первом входе
     parts = (message.text or "").split(maxsplit=1)
     payload = parts[1].strip() if len(parts) > 1 else ""
-    if payload in ("settings", "requisites") and is_staff(message.from_user):
-        await send_settings_panel(bot, message.from_user)
-        if payload == "requisites":
-            await show_requisites(bot, message.from_user.id)
+    if payload.startswith("app_") and WEBAPP_URL:
+        go = re.sub(r"[^a-z0-9_]", "", payload[4:].lower())[:20]
+        await message.answer("🖤 <b>CortexEdits</b>", reply_markup=kb([[app_btn("📱 Открыть приложение", go, style="primary")]]), parse_mode="HTML")
         return
     if payload.startswith("job_") and payload[4:].isdigit() and is_staff(message.from_user):
         no = int(payload[4:])
@@ -1955,9 +1572,6 @@ async def cb_menu_home(callback: CallbackQuery, bot: Bot):
     await leave_screen(callback)
 
 
-@router.callback_query(F.data == "menu_private")
-async def cb_menu_private(callback: CallbackQuery):
-    await callback.answer(PRIVATE_CHANNEL_TEXT, show_alert=True)
 
 
 @router.callback_query(F.data == "menu_profile")
@@ -2215,7 +1829,6 @@ async def start_app_draft(bot: Bot, user_id: int, price: str, app: dict):
         parse_mode="HTML",
         disable_web_page_preview=True,
     )
-    settings_wait.pop(user_id, None)  # иначе файлы попали бы в ввод настроек
     drafts[user_id] = {
         "price": price,
         "messages": previous["messages"] if previous else [],
@@ -3716,7 +3329,8 @@ async def complete_order(bot: Bot, order, by: str):
             user_id,
             f"🖤 <b>Заказ №{order['no']} завершён</b>\nСпасибо, что выбрал CortexEdits.",
             reply_markup=kb([
-                [btn("⭐ Оставить отзыв", url=SUPPORT_URL, style="success")],
+                [app_btn("⭐ Оставить отзыв", f"review_{order['no']}", style="success") if WEBAPP_URL
+                 else btn("⭐ Оставить отзыв", url=SUPPORT_URL, style="success")],
                 [btn("📢 Канал", url=CHANNEL_URL), order_app_btn()],
             ]),
             parse_mode="HTML",
@@ -4386,6 +4000,24 @@ async def cmd_panel(message: Message, bot: Bot):
         )
 
 
+@router.message(Command("app"), F.chat.id == WORK_GROUP_ID)
+async def cmd_app(message: Message, bot: Bot):
+    """/app в рабочей группе: кнопка, которая открывает приложение с очередью заказов."""
+    if message.from_user is None or not is_dev_id(message.from_user.id):
+        return
+    link = app_direct_link("team")
+    await safe_delete(message)
+    if not link:
+        return
+    await bot.send_message(
+        message.chat.id,
+        "🛠 <b>Рабочая панель</b>\n<i>Свободные заказы, мои заказы и статистика</i>",
+        message_thread_id=message.message_thread_id,
+        reply_markup=kb([[btn("📱 Открыть приложение", url=link, style="primary")]]),
+        parse_mode="HTML",
+    )
+
+
 @router.message(F.chat.id == WORK_GROUP_ID, F.message_thread_id)
 async def dev_to_client_chat(message: Message, bot: Bot):
     if message.from_user is None or message.from_user.is_bot:
@@ -4580,6 +4212,9 @@ async def cleanup_loop(bot: Bot):
                 last_paid_ping.pop(key, None)
             for key in [k for k, t in last_order_ts.items() if mono - t > 3600]:
                 last_order_ts.pop(key, None)
+            if visits_dirty["v"]:
+                visits_dirty["v"] = False
+                save_state()
             msg_flood.prune()
             cb_flood.prune()
             for order in [
@@ -4652,6 +4287,7 @@ async def main():
         WEBAPP_URL = ""
     move_old_state()
     migrated = load_state()
+    load_reviews()
     if save_state(durable=True):
         logging.info("Файл состояния: %s", os.path.abspath(STATE_FILE))
     else:
@@ -4679,59 +4315,11 @@ async def main():
                 await send_panel(bot, order)
         except Exception:
             logging.exception("Не удалось обновить тему заказа №%s", order["no"])
-    if bot_info["settings_migrated"]:
-        # старую тему «Реквизиты» переименовываем в «Настройки», старую инструкцию убираем
-        try:
-            await bot.edit_forum_topic(
-                chat_id=WORK_GROUP_ID,
-                message_thread_id=service_topics["settings"],
-                name=SETTINGS_TOPIC_NAME,
-            )
-        except Exception:
-            logging.exception("Не удалось переименовать тему")
-        if bot_info["old_intro"]:
-            try:
-                await bot.delete_message(WORK_GROUP_ID, bot_info["old_intro"])
-            except Exception:
-                pass
-        bot_info["settings_migrated"] = False
-        save_state()
-    for key, name in (
-        ("history", HISTORY_TOPIC_NAME),
-        ("settings", SETTINGS_TOPIC_NAME),
-        ("notes", NOTES_TOPIC_NAME),
-    ):
+    for key, name in (("history", HISTORY_TOPIC_NAME), ("notes", NOTES_TOPIC_NAME)):
         try:
             await ensure_service_topic(bot, key, name)
-            if key == "settings" and not service_topics.get("settings_intro"):
-                link = f"https://t.me/{bot_info['username']}?start=settings"
-                intro = await tg_call(
-                    bot.send_message,
-                    chat_id=WORK_GROUP_ID,
-                    message_thread_id=service_topics["settings"],
-                    text=(
-                        "⚙️ <b>Настройки</b>\n\n"
-                        "Панель открывается в личке с ботом и выезжает снизу — как кнопки"
-                        " «Готово / Отменить»:\n"
-                        "▪️ 💳 реквизиты\n▪️ 📋 твои заказы\n▪️ 📊 статистика"
-                    ),
-                    reply_markup=kb([[btn("⚙️ Открыть настройки", url=link, style="primary")]])
-                    if bot_info["username"]
-                    else None,
-                    parse_mode="HTML",
-                )
-                service_topics["settings_intro"] = intro.message_id
-                save_state()
-                try:
-                    await bot.pin_chat_message(
-                        WORK_GROUP_ID, intro.message_id, disable_notification=True
-                    )
-                except Exception:
-                    pass
         except Exception:
-            logging.exception(
-                "Не удалось создать тему «%s» — дай боту право «Управление темами»", name
-            )
+            logging.exception("Не удалось создать тему «%s» — дай боту право «Управление темами»", name)
     web_runner = await start_webapp(bot)
     await set_app_menu_button(bot)
     print("Бот успешно запущен!")
