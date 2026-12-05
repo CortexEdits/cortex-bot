@@ -116,6 +116,8 @@ def create_app(core, bot) -> web.Application:
     hits = {}  # {user_id: deque} — защита от спама запросами
     avatar_cache = {}  # {user_id: (когда, байты фото или None)}
     seen_keys = {}  # {(user_id, ключ): время} — защита от двойной отправки заявки
+    promo_tries = {}  # {user_id: deque} — попытки ввода промокода (защита от перебора)
+    preview_cache = {}  # {file_id: (когда, байты)} — превью не качается из Telegram при каждом показе
 
     def ok(**data):
         return web.json_response({"ok": True, **data}, headers={"Cache-Control": "no-store"})
@@ -432,6 +434,16 @@ def create_app(core, bot) -> web.Application:
 
     async def promo_check(request):
         user = auth(request)
+        if not core.is_dev_id(user.id):
+            now = time.monotonic()
+            tries = promo_tries.setdefault(user.id, deque())
+            while tries and now - tries[0] > 60:
+                tries.popleft()
+            if len(tries) >= 8:
+                raise ApiError("Слишком много попыток — подожди минуту", 429)
+            tries.append(now)
+            if len(promo_tries) > 5000:
+                promo_tries.clear()
         data = await body(request)
         tariff = str(data.get("tariff", ""))
         if not core.valid_price(tariff):
@@ -473,10 +485,20 @@ def create_app(core, bot) -> web.Application:
             raise ApiError("Превью не найдено", 404)
         if info.get("size", 0) > MAX_PREVIEW_SIZE:
             raise ApiError("Превью слишком большое — оно в чате с ботом", 413)
+        cached = preview_cache.get(info["file_id"])
+        if cached and time.monotonic() - cached[0] < 900:
+            payload = cached[1]
+        else:
+            payload = None
         try:
-            tg_file = await bot.get_file(info["file_id"])
-            buffer = io.BytesIO()
-            await bot.download_file(tg_file.file_path, destination=buffer)
+            if payload is None:
+                tg_file = await bot.get_file(info["file_id"])
+                buffer = io.BytesIO()
+                await bot.download_file(tg_file.file_path, destination=buffer)
+                payload = buffer.getvalue()
+                if len(preview_cache) >= 6:
+                    preview_cache.pop(min(preview_cache, key=lambda k: preview_cache[k][0]), None)
+                preview_cache[info["file_id"]] = (time.monotonic(), payload)
         except Exception:
             logging.exception("Не удалось скачать превью заказа №%s", order["no"])
             raise ApiError("Не получилось загрузить превью — оно есть в чате с ботом", 502) from None
@@ -484,7 +506,7 @@ def create_app(core, bot) -> web.Application:
         if not mime.startswith(("video/", "image/")) or mime == "image/svg+xml":
             raise ApiError("Это превью можно открыть только в чате с ботом", 415)
         return web.Response(
-            body=buffer.getvalue(), content_type=mime,
+            body=payload, content_type=mime,
             headers={"Cache-Control": "private, max-age=600"},
         )
 

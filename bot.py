@@ -330,13 +330,38 @@ def save_state(durable: bool = False) -> bool:
         return False
 
 
+def _file_has_reviews(path: str) -> bool:
+    try:
+        with open(path, encoding="utf-8") as f:
+            return bool(json.load(f).get("reviews"))
+    except Exception:
+        return False
+
+
+def rotate_review_backup():
+    """Раз в сутки кладёт копию отзывов в папку reviews_backups (хранится 14 последних)."""
+    try:
+        if not _file_has_reviews(REVIEWS_FILE):
+            return
+        folder = os.path.join(os.path.dirname(os.path.abspath(REVIEWS_FILE)), "reviews_backups")
+        os.makedirs(folder, exist_ok=True)
+        target = os.path.join(folder, f"reviews-{day_key()}.json")
+        if not os.path.exists(target):
+            shutil.copy2(REVIEWS_FILE, target)
+        for old in sorted(os.listdir(folder))[:-14]:
+            os.remove(os.path.join(folder, old))
+    except OSError:
+        logging.exception("Не удалось сделать копию отзывов")
+
+
 def save_reviews() -> bool:
-    """Отзывы пишутся в свой файл; прежняя копия остаётся как .bak."""
+    """Отзывы пишутся в свой файл; прежняя копия остаётся как .bak (только если она
+    целая и не пустая — битый файл не затрёт хорошую копию)."""
     data = {"reviews": list(reviews.values()), "deleted": sorted(deleted_reviews)}
     tmp = REVIEWS_FILE + ".tmp"
     try:
         os.makedirs(os.path.dirname(os.path.abspath(REVIEWS_FILE)), exist_ok=True)
-        if os.path.isfile(REVIEWS_FILE):
+        if os.path.isfile(REVIEWS_FILE) and _file_has_reviews(REVIEWS_FILE):
             shutil.copy2(REVIEWS_FILE, REVIEWS_FILE + ".bak")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -384,6 +409,7 @@ def load_reviews():
     if added or (data is None and reviews):
         save_reviews()
     logging.info("Отзывов загружено: %d", len(reviews))
+    rotate_review_backup()
 
 
 def day_key(ts=None) -> str:
@@ -611,18 +637,22 @@ async def safe_delete(message):
 async def temp_notice(bot: Bot, thread_id: int, text: str, markup=None, ttl: float = 10):
     """Короткая подсказка в теме заказа, которая сама исчезает — чат не засоряется.
     Обычная (inline) клавиатура на ней не трогает панель под строкой ввода."""
-    try:
-        sent = await tg_call(
-            bot.send_message,
-            chat_id=WORK_GROUP_ID,
-            message_thread_id=thread_id,
-            text=text[:4096],
-            reply_markup=markup,
-            parse_mode="HTML",
-            disable_notification=True,
-        )
-    except Exception:
-        logging.exception("Не удалось отправить подсказку в тему %s", thread_id)
+    sent = None
+    for use_markup in ((markup, None) if markup else (None,)):
+        try:
+            sent = await tg_call(
+                bot.send_message,
+                chat_id=WORK_GROUP_ID,
+                message_thread_id=thread_id,
+                text=text[:4096],
+                reply_markup=use_markup,
+                parse_mode="HTML",
+                disable_notification=True,
+            )
+            break
+        except Exception:
+            logging.exception("Не удалось отправить подсказку в тему %s (кнопки: %s)", thread_id, bool(use_markup))
+    if sent is None:
         return None
 
     async def _later():
@@ -1395,13 +1425,16 @@ def requisites_problem(dev_id):
 
 
 def requisites_link_kb():
-    if WEBAPP_URL:
-        return kb([[app_btn("💳 Добавить реквизиты", "req", style="primary")]])
+    """Подсказка уходит в тему рабочей группы, а кнопки web_app в группах Telegram
+    запрещает (BUTTON_TYPE_INVALID) — из-за этого сообщение раньше не отправлялось
+    вовсе и «Отправить превью» молча ничего не делала. Поэтому здесь обычная ссылка
+    на бота: он сам пришлёт кнопку открытия приложения."""
     username = bot_info.get("username")
     if not username:
         return None
+    payload = "app_req" if WEBAPP_URL else "requisites"
     return kb([[
-        btn("💳 Добавить реквизиты", url=f"https://t.me/{username}?start=requisites", style="primary")
+        btn("💳 Добавить реквизиты", url=f"https://t.me/{username}?start={payload}", style="primary")
     ]])
 
 
@@ -3193,7 +3226,7 @@ async def tell_dev(bot: Bot, order, err: str):
         order["thread_id"],
         err,
         markup=requisites_link_kb() if is_req else None,
-        ttl=30 if is_req else 10,
+        ttl=90 if is_req else 20,
     )
 
 
@@ -4212,6 +4245,7 @@ async def cleanup_loop(bot: Bot):
                 last_paid_ping.pop(key, None)
             for key in [k for k, t in last_order_ts.items() if mono - t > 3600]:
                 last_order_ts.pop(key, None)
+            rotate_review_backup()
             if visits_dirty["v"]:
                 visits_dirty["v"] = False
                 save_state()
