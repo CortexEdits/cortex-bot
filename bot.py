@@ -2206,14 +2206,35 @@ async def refresh_topic_card(bot: Bot, order):
             if "not modified" in str(e).lower():
                 return
             logging.warning("Не удалось отредактировать карточку: %s", e)
-    sent = await tg_call(
-        bot.send_message,
-        chat_id=WORK_GROUP_ID,
-        message_thread_id=order["thread_id"],
-        text=text,
-        reply_markup=markup,
-        parse_mode="HTML",
-    )
+    try:
+        sent = await tg_call(
+            bot.send_message,
+            chat_id=WORK_GROUP_ID,
+            message_thread_id=order["thread_id"],
+            text=text,
+            reply_markup=markup,
+            parse_mode="HTML",
+        )
+    except Exception as e:
+        # Тему заказа удалили в группе вручную — создаём новую и переносим заказ в неё
+        if "thread not found" not in str(e).lower() or order.get("no") not in orders:
+            raise
+        old_thread = order["thread_id"]
+        name = f"[{order['price']}₽] Заказ №{order['no']} | {order.get('client_name') or ''}"
+        topic = await tg_call(bot.create_forum_topic, chat_id=WORK_GROUP_ID, name=name[:120])
+        dev_sessions.pop(old_thread, None)
+        order["thread_id"] = topic.message_thread_id
+        for key in ("topic_msg_id", "panel_msg_id", "panel_v"):
+            order[key] = None
+        logging.warning("Тема заказа №%s была удалена — создана заново", order["no"])
+        sent = await tg_call(
+            bot.send_message,
+            chat_id=WORK_GROUP_ID,
+            message_thread_id=order["thread_id"],
+            text=text,
+            reply_markup=markup,
+            parse_mode="HTML",
+        )
     order["topic_msg_id"] = sent.message_id
     save_state()
 
