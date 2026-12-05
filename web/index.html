@@ -10,7 +10,7 @@
       http-equiv="Content-Security-Policy"
       content="default-src 'none'; script-src 'self' 'unsafe-inline' https://telegram.org; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; base-uri 'none'; form-action 'none';"
     />
-    <meta name="theme-color" content="#000000" />
+    <meta name="theme-color" content="#0b0b0b" />
     <link rel="icon" href="data:," />
     <title>CortexEdits.</title>
 
@@ -546,6 +546,47 @@
       ::selection { background: rgba(255,255,255,.3); }
       @media (hover: none) { .btn:hover, .list-btn:hover, .tariff-btn:hover { filter: none; } }
       @media (min-width: 640px) { .card { padding: 20px; } }
+    
+      /* ---------- v5: ровный фон, без анимаций, простая нижняя обводка у кнопок ---------- */
+      :root { --bg: #0b0b0b; --surface: #141414; --surface-2: #1b1b1b; --field: #0b0b0b;
+        --border: #2a2a2a; --border-strong: #3a3a3a; --glass: #141414; --ring: #2a2a2a; }
+      html, body { background: #0b0b0b; overscroll-behavior: none; }
+      .bg-layer { display: none !important; }
+      .topbar { position: static; background: none; margin-left: 0; margin-right: 0; padding: 0; }
+      html { scroll-behavior: auto; }
+      *, *::before, *::after { backdrop-filter: none !important; -webkit-backdrop-filter: none !important; }
+
+      /* убираем декоративные анимации (крутилка загрузки остаётся) */
+      .view.is-active, .list-grid > .card, .stack > .card, .modal-sheet,
+      .btn-white::after, .news-hero::after, .skeleton, .rv-dist-bar i { animation: none !important; }
+      .btn-white::after, .news-hero::after { display: none !important; }
+
+      /* карточки и поверхности — плоские, без свечения */
+      .card { background: #141414; border: 1px solid #2a2a2a; box-shadow: none; }
+      .list-btn, .kpi-box, .toast { background: #141414; box-shadow: none; }
+      .modal-backdrop { background: rgba(0,0,0,.8); }
+      .modal-sheet { background: #141414; }
+      .nav-inner { background: #141414; border: 1px solid #2a2a2a; box-shadow: none; }
+      .nav-indicator { background: #232323; border-color: #3a3a3a; box-shadow: none; }
+      .price-box, .play, .badge, .progress-fill, .tariff-btn.is-selected, .rv-stars { box-shadow: none; text-shadow: none; }
+      .alert { background: #1f1f1f; }
+      .logo { background: none; -webkit-background-clip: border-box; background-clip: border-box; color: #fff; }
+      .logo b { -webkit-text-fill-color: currentColor; color: #777; }
+      .skeleton { background: #161616; }
+
+      /* кнопки: плоские, одна простая линия снизу */
+      .btn { background: #1b1b1b; color: #fff; border: 1px solid #2f2f2f; border-bottom: 3px solid #050505;
+        box-shadow: none; transition: none; }
+      .btn:active { transform: translateY(2px); border-bottom-width: 1px; }
+      .btn-white { background: #fff; color: #000; border: 1px solid #fff; border-bottom: 3px solid #8c8c8c; box-shadow: none; }
+      .btn-ghost, .btn-quiet { background: transparent; border: 1px solid #2f2f2f; border-bottom: 3px solid #2f2f2f; }
+      .btn-quiet { color: var(--text-muted); }
+      .btn:disabled { border-bottom-width: 1px; }
+      .fallback-cta .btn { box-shadow: none; }
+      .fallback-cta .btn-ghost { background: #141414; }
+      .tariff-btn, .topic, .chip { background: #141414; border-bottom: 3px solid #2a2a2a; transition: none; }
+      .tariff-btn.is-selected, .topic.is-selected, .chip.is-selected { background: #1f1f1f; border-color: #fff; border-bottom-color: #fff; }
+      .tariff-btn:active, .topic:active, .chip:active, .list-btn:active, .nav-btn:active { transform: none; }
     </style>
   </head>
   <body>
@@ -2798,9 +2839,10 @@
           try {
             tg.ready();
             tg.expand();
-            if (typeof tg.setHeaderColor === 'function') tg.setHeaderColor('#0d0d0d');
-            if (typeof tg.setBackgroundColor === 'function') tg.setBackgroundColor('#000000');
+            if (typeof tg.setHeaderColor === 'function') tg.setHeaderColor('#0b0b0b');
+            if (typeof tg.setBackgroundColor === 'function') tg.setBackgroundColor('#0b0b0b');
             if (typeof tg.disableVerticalSwipes === 'function') tg.disableVerticalSwipes();
+            if (typeof tg.setBottomBarColor === 'function') tg.setBottomBarColor('#0b0b0b');
             if (typeof tg.onEvent === 'function') tg.onEvent('viewportChanged', updateViewport);
             if (tg.BackButton) tg.BackButton.onClick(handleBackNav);
             if (tg.MainButton) tg.MainButton.onClick(submitOrder);
