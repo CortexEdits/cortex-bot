@@ -832,6 +832,11 @@
             <div class="table-wrap"><table id="tablePeriods"></table></div>
           </div>
           <div class="card">
+            <h2 class="h2">Путь клиента</h2>
+            <p class="muted">Сколько заявок дошло до каждого шага — видно, где теряются клиенты.</p>
+            <div class="table-wrap"><table id="tableFunnel"></table></div>
+          </div>
+          <div class="card">
             <h2 class="h2">По тарифам</h2>
             <div class="table-wrap"><table id="tableTariffs"></table></div>
           </div>
@@ -1964,6 +1969,7 @@
             var item = createEl('div', 'kpi-box');
             item.appendChild(createEl('div', 'muted', k.label));
             item.appendChild(createEl('div', 'kpi-val', k.value));
+            if (k.hint) item.appendChild(createEl('div', 'muted', k.hint));
             grid.appendChild(item);
           });
           box.appendChild(grid);
@@ -2008,11 +2014,13 @@
             var box = createEl('div', 'kpi-box');
             box.appendChild(createEl('div', 'muted', k.label));
             box.appendChild(createEl('div', 'kpi-val', k.value));
+            if (k.hint) box.appendChild(createEl('div', 'muted', k.hint));
             totals.appendChild(box);
           });
-          fillTable('tablePeriods', ['Период', 'Новые', 'Выдано', 'Отмены', 'Сумма'], report.periods);
+          fillTable('tablePeriods', ['Период', 'Новые', 'Выдано', 'Отмены', 'Сумма', 'Ср. чек'], report.periods);
+          fillTable('tableFunnel', ['Шаг', 'Заказов', 'Доля'], report.funnel || []);
           fillTable('tableTariffs', ['Тариф', 'Заказов', 'Выдано', 'Сумма'], report.tariffs);
-          fillTable('tableExecutors', ['Исполнитель', 'Выдано', 'В работе', 'Сумма'], report.executors);
+          fillTable('tableExecutors', ['Исполнитель', 'Выдано', 'В работе', 'Сумма', 'Оценка'], report.executors);
           state.adminOrders = report.orders;
           renderAdminOrders();
           document.getElementById('adminOrdersNote').textContent =
@@ -2365,6 +2373,8 @@
               syncTelegramBars();
             }
             updateOrderBanner();
+            var unrated = state.orders.filter(function (o) { return o.is_completed && !o.reviewed && !rvo.skipped[o.id]; })[0];
+            if (unrated && !document.getElementById('rvOv').classList.contains('is-open')) openReview(unrated.id);
             document.getElementById('clearOrdersBtn').hidden = !state.orders.some(function (o) { return !o.is_active; });
             var snapshot = JSON.stringify([state.orders, state.draft]);
             if (snapshot !== lastOrdersSnapshot) {
@@ -2875,9 +2885,9 @@
             var reqBtn = document.querySelector('#teamSubNav [data-teamtab="reqs"]');
             if (reqBtn) reqBtn.click();
           }
+          if (state.pendingReview && !/^review_\d+$/.test(go || '')) openReview(state.pendingReview);
         });
         loadOrders();
-        window.setTimeout(function () { if (state.pendingReview && !document.getElementById('rvOv').classList.contains('is-open')) openReview(state.pendingReview); }, 900);
         if (document.fonts && document.fonts.ready) document.fonts.ready.then(updateNavIndicator);
       })();
     </script>

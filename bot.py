@@ -7,11 +7,13 @@ import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import sys
 import time
 from collections import deque
 from datetime import datetime, timedelta, timezone
+from urllib.parse import quote
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
 from aiogram.exceptions import (
@@ -115,9 +117,11 @@ P_CLOSE = "❌ Закрыть заказ"
 P_DONE = "✅ Завершить заказ"
 P_FINAL2 = "📦 Отправить ещё файл"
 P_REQCHK = "💳 Проверить реквизиты"
+P_DUE = "⏰ Срок готовности"
+P_TPL = "💬 Шаблоны"
 PANEL_LABELS = {
     P_PREVIEW, P_PREVIEW2, P_PAID, P_FINAL, P_SEND, P_CANCEL, P_XFER, P_INFO, P_APP, P_CLOSE,
-    P_DONE, P_FINAL2, P_REQCHK,
+    P_DONE, P_FINAL2, P_REQCHK, P_DUE, P_TPL,
 }
 
 MSG_NO_REQUISITES = (
@@ -133,6 +137,27 @@ SESSION_COUNT_DELAY = 1.0
 ALBUM_SIZE = 10
 # Сколько прошлых заказов показывать в «Мои заказы»
 MAX_HISTORY = 5
+
+# --- Рост: рефералка, отзывы ---
+REF_FRIEND_PERCENT = 10  # скидка другу на первый заказ (промокод пригласившего)
+REF_REWARD_PERCENT = 10  # награда пригласившему после первого завершённого заказа друга
+REF_REWARD_DAYS = 60  # сколько дней живёт награда
+REVIEW_REMIND_AFTER = 24 * 3600  # через сколько после завершения напомнить про отзыв
+REVIEW_REMIND_UNTIL = 7 * 24 * 3600  # и до какого срока напоминаем
+BACKUP_HOUR = 4  # бэкап и дайджест владельцу — после этого часа по Москве
+DUE_SOON = 4 * 3600  # за сколько до срока напомнить исполнителю
+DUE_HOUR = 21  # срок готовности — до этого часа (МСК) выбранного дня
+
+# Быстрые ответы клиенту (кнопка «💬 Шаблоны» на панели). Править можно прямо здесь:
+# (название кнопки, текст, который уйдёт клиенту)
+TEMPLATES = (
+    ("👋 Принял, начинаю", "Привет! Принял твой заказ и начинаю делать 🖤 Как будет превью — сразу напишу."),
+    ("📎 Нужны исходники лучше", "Для эдита нужны исходники получше: видео файлом (не сжатым), лучше без лишних склеек. Скинь, пожалуйста, сюда 🙏"),
+    ("🎬 Превью готово", "Превью готово 🎬 Посмотри и напиши, всё ли нравится — внесу правки до оплаты."),
+    ("⏳ Чуть задержусь", "Немного задержусь с заказом, но делаю — напишу, как будет готово. Спасибо за терпение 🖤"),
+    ("💳 Напомнить об оплате", "Превью у тебя уже есть 👆 Если нравится — оплати в приложении (кнопка «Оплатить»), и я сразу пришлю готовый файл."),
+    ("🙏 Спасибо за заказ", "Спасибо за заказ! Если всё понравилось — буду рад отзыву в приложении 🖤"),
+)
 
 # Служебные темы в рабочей группе (бот создаёт их сам при запуске)
 HISTORY_TOPIC_NAME = "📜 История заказов"
@@ -227,6 +252,8 @@ deleted_reviews = set()  # номера заказов, чьи отзывы уд
 visits = {}  # {"ГГГГ-ММ-ДД": {"users": [id, ...], "opens": N}} — заходы в приложение
 stats_base = {"ts": 0.0}  # статистика считается с этого момента (админ может сбросить)
 visits_dirty = {"v": False}
+referrers = {}  # {"id друга": {"by": id пригласившего, "done": получил ли тот награду}}
+backup_info = {"day": ""}  # когда в последний раз отправляли бэкап владельцу
 promos = {}  # {КОД: {"percent", "max_uses", "used", "users"}} — промокоды (создаёт админ в приложении)
 
 router = Router()
@@ -284,6 +311,19 @@ def fmt_ts(ts) -> str:
         return "—"
 
 
+def due_ts(days: int) -> float:
+    """Срок готовности: выбранный день, DUE_HOUR:00 по Москве."""
+    d = datetime.now(TZ) + timedelta(days=days)
+    return d.replace(hour=DUE_HOUR, minute=0, second=0, microsecond=0).timestamp()
+
+
+def fmt_due(ts) -> str:
+    try:
+        return datetime.fromtimestamp(ts, TZ).strftime("%d.%m")
+    except Exception:
+        return "—"
+
+
 def rebuild_indexes():
     user_active.clear()
     thread_order.clear()
@@ -310,6 +350,8 @@ def save_state(durable: bool = False) -> bool:
         "promos": promos,
         "visits": visits,
         "stats_base": stats_base["ts"],
+        "referrers": referrers,
+        "last_backup": backup_info["day"],
     }
     tmp_path = STATE_FILE + ".tmp"
     try:
@@ -490,6 +532,9 @@ def load_state():
     visits.clear()
     visits.update(data.get("visits") or {})
     stats_base["ts"] = float(data.get("stats_base") or 0)
+    referrers.clear()
+    referrers.update(data.get("referrers") or {})
+    backup_info["day"] = str(data.get("last_backup") or "")
     for d in data.get("devs") or []:
         d = int(d)
         if d not in extra_devs:
@@ -970,6 +1015,13 @@ def promo_check(code, user_id: int):
         return None, "Срок промокода закончился"
     if user_id in promo.get("users", []):
         return None, "Ты уже использовал(а) этот промокод"
+    if promo.get("only_for") and promo["only_for"] != user_id:
+        return None, "Такого промокода нет"  # награда за друга — только её владельцу
+    if promo.get("ref_owner"):
+        if promo["ref_owner"] == user_id:
+            return None, "Свой промокод использовать нельзя — отправь его другу"
+        if any(o["user_id"] == user_id and o["status"] != "cancelled" for o in orders.values()):
+            return None, "Этот промокод — только для первого заказа"
     return {"code": code, "percent": int(promo["percent"])}, None
 
 
@@ -980,6 +1032,68 @@ def seed_promos():
             "percent": NY_PROMO_PERCENT, "max_uses": 0, "used": 0, "users": [], "expires": NY_PROMO_UNTIL,
         }
         save_state()
+
+
+def ref_code(uid: int) -> str:
+    n, out = int(uid), ""
+    while n:
+        n, r = divmod(n, 36)
+        out = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"[r] + out
+    return "REF" + out
+
+
+def ensure_ref_promo(uid: int) -> str:
+    """Личный промокод для приглашения друзей (создаётся один раз)."""
+    code = ref_code(uid)
+    if code not in promos:
+        promos[code] = {
+            "percent": REF_FRIEND_PERCENT, "max_uses": 0, "used": 0, "users": [], "ref_owner": uid,
+        }
+        save_state()
+    return code
+
+
+def done_count(uid: int) -> int:
+    return sum(1 for o in orders.values() if o["user_id"] == uid and o["status"] == "done")
+
+
+def register_referral(uid: int, ref_uid: int):
+    """Друг пришёл по ссылке пригласившего. Возвращает промокод пригласившего или None."""
+    if uid == ref_uid or str(uid) in referrers or uid in banned:
+        return None
+    if ref_uid not in known_users and not is_dev_id(ref_uid):
+        return None
+    if any(o["user_id"] == uid for o in orders.values()):
+        return None  # уже клиент — приглашение не засчитываем
+    referrers[str(uid)] = {"by": ref_uid, "done": False}
+    save_state()
+    return ensure_ref_promo(ref_uid)
+
+
+async def reward_referrer(bot: Bot, order):
+    """Первый завершённый заказ друга — пригласившему личный промокод на скидку."""
+    rec = referrers.get(str(order["user_id"]))
+    if not rec or rec.get("done") or done_count(order["user_id"]) != 1:
+        return
+    rec["done"] = True
+    code = "BONUS-" + secrets.token_hex(3).upper()
+    promos[code] = {
+        "percent": REF_REWARD_PERCENT, "max_uses": 1, "used": 0, "users": [],
+        "only_for": rec["by"], "expires": now_ts() + REF_REWARD_DAYS * 86400,
+    }
+    save_state()
+    try:
+        await bot.send_message(
+            rec["by"],
+            "🎁 <b>Твой друг получил свой эдит!</b>\n"
+            f"Держи подарок: <b>−{REF_REWARD_PERCENT}%</b> на следующий заказ.\n"
+            f"Промокод: <code>{code}</code> (действует {REF_REWARD_DAYS} дн.)\n"
+            "<i>Вставь его при оформлении заказа в приложении.</i>",
+            reply_markup=back_to_menu_kb(),
+            parse_mode="HTML",
+        )
+    except Exception:
+        logging.exception("Не удалось отправить награду за друга (%s)", rec["by"])
 
 
 def ny_promo_info():
@@ -1051,12 +1165,13 @@ def main_menu_text(user_id: int) -> str:
 
 def main_menu_kb(user_id: int):
     if not WEBAPP_URL:
-        return kb([[order_app_btn()], [btn("🛠 Поддержка", "menu_profile")]])
+        return kb([[order_app_btn()], [btn("🎁 Пригласить друга", "menu_ref")], [btn("🛠 Поддержка", "menu_profile")]])
     orders_label = "📦 Заказы" + (" • 1" if user_id in user_active else "")
     rows = [
         [order_app_btn()],
         [app_btn(orders_label, "orders"), app_btn("⭐ Отзывы", "reviews")],
         [app_btn("📰 Новости и акции", "news"), btn("🛠 Поддержка", "menu_profile")],
+        [btn("🎁 Пригласить друга", "menu_ref")],
     ]
     if is_dev_id(user_id):
         rows.append([app_btn("🛠 Рабочая панель", "team", style="primary")])
@@ -1084,10 +1199,13 @@ def build_client_text(order) -> str:
         4: "Оплата получена ✅\nГотовим файл.",
         5: "Готово 🖤\nФайл выше 👆 Всё ок — жми «Завершить». Правки — просто напиши.",
     }
+    desc = descriptions[stage]
+    if stage == 2 and order.get("due"):
+        desc += f"\n⏰ Превью будет готово к <b>{fmt_due(order['due'])}</b>"
     return (
         f"🖤 <b>Заказ №{order['no']}</b> · {esc(str(pay_amount(order)))} ₽\n"
         f"{progress_bar(stage)} {stage}/{TOTAL_STEPS} · {STEP_NAMES[stage]}\n\n"
-        f"<blockquote>{descriptions[stage]}</blockquote>"
+        f"<blockquote>{desc}</blockquote>"
     )
 
 
@@ -1238,6 +1356,10 @@ PHONE_RE = re.compile(
 )
 CARD_RE = re.compile(r"(?<!\d)\d(?:[ \-]?\d){12,18}(?!\d)")
 ACCOUNT_RE = re.compile(r"(?<!\d)\d{20}(?!\d)")
+# Крипто-кошельки: ETH/BSC/Polygon (0x…), TRON/USDT-TRC20 (T…), TON (EQ…/UQ…), bech32 BTC (bc1…)
+CRYPTO_RE = re.compile(
+    r"(?<![A-Za-z0-9])(0x[a-fA-F0-9]{40}|T[1-9A-HJ-NP-Za-km-z]{33}|(?:EQ|UQ)[A-Za-z0-9_\-]{46}|bc1[a-z0-9]{25,60})(?![A-Za-z0-9])"
+)
 BANK_WORDS = (
     "банк", "bank", "сбер", "тинькофф", "т-банк", "т банк", "тбанк", "tinkoff",
     "альфа", "втб", "райф", "газпром", "озон", "ozon", "юмани", "yoomoney", "яндекс",
@@ -1275,12 +1397,16 @@ def check_requisites(text):
     if len(text) > MAX_REQUISITES_LEN:
         return [f"Слишком длинно — до {MAX_REQUISITES_LEN} символов."], [], []
 
-    for m in PHONE_RE.finditer(text):
+    crypto = [m.group() for m in CRYPTO_RE.finditer(text)]
+    for addr in dict.fromkeys(crypto):
+        found.append(f"🪙 Крипто: <code>{addr}</code>")
+    scan = CRYPTO_RE.sub(lambda m: " " * len(m.group()), text)
+    for m in PHONE_RE.finditer(scan):
         digits = re.sub(r"\D", "", m.group())
         if digits[0] == "8":
             digits = "7" + digits[1:]
         found.append(f"📱 СБП / телефон: <code>{fmt_phone(digits)}</code>")
-    rest = PHONE_RE.sub(lambda m: " " * len(m.group()), text)
+    rest = PHONE_RE.sub(lambda m: " " * len(m.group()), scan)
 
     for m in ACCOUNT_RE.finditer(rest):
         found.append(f"🏦 Счёт: <code>{m.group()}</code>")
@@ -1304,7 +1430,7 @@ def check_requisites(text):
         low = text.lower()
         if not re.search(r"[A-Za-zА-Яа-яЁё]{2,}", text):
             warnings.append("Добавь имя получателя и банк — клиенты охотнее платят, когда видят, кому.")
-        elif not any(w in low for w in BANK_WORDS):
+        elif not crypto and not any(w in low for w in BANK_WORDS):
             warnings.append("Не вижу название банка — клиенту будет проще, если его указать.")
     return errors, warnings, found
 
@@ -1317,7 +1443,8 @@ def requisites_lines(text) -> list:
     нажатием), имя и банк — обычным текстом. Если номеров не нашли — всё в <code>."""
     text = (text or "").strip()
     cards, phones, accounts = [], [], []
-    rest = text
+    cryptos = list(dict.fromkeys(m.group() for m in CRYPTO_RE.finditer(text)))
+    rest = CRYPTO_RE.sub(" ", text)
     for m in PHONE_RE.finditer(rest):
         d = re.sub(r"\D", "", m.group())
         d = "7" + d[1:] if d[0] == "8" else d
@@ -1338,6 +1465,8 @@ def requisites_lines(text) -> list:
         lines.append(f"📱 СБП: <code>{v}</code>")
     for v in dict.fromkeys(accounts):
         lines.append(f"🏦 Счёт: <code>{v}</code>")
+    for v in cryptos:
+        lines.append(f"🪙 Крипто: <code>{v}</code>")
     if not lines:
         return [f"<code>{esc(text)}</code>"]
     rest = _LABEL_WORDS_RE.sub(" ", rest)
@@ -1482,6 +1611,9 @@ async def cmd_start(message: Message, bot: Bot):
     is_admin(message.from_user)  # привязывает админа при первом входе
     parts = (message.text or "").split(maxsplit=1)
     payload = parts[1].strip() if len(parts) > 1 else ""
+    ref_promo = None
+    if payload.startswith("ref_") and payload[4:].isdigit():
+        ref_promo = register_referral(message.from_user.id, int(payload[4:]))
     if payload.startswith("app_") and WEBAPP_URL:
         go = re.sub(r"[^a-z0-9_]", "", payload[4:].lower())[:20]
         await message.answer("🖤 <b>CortexEdits</b>", reply_markup=kb([[app_btn("📱 Открыть приложение", go, style="primary")]]), parse_mode="HTML")
@@ -1498,6 +1630,38 @@ async def cmd_start(message: Message, bot: Bot):
     if drafts.pop(message.chat.id, None) is not None:
         await remove_reply_kb(bot, message.chat.id)
     await show_main_menu(bot, message.chat.id)
+    if ref_promo:
+        await message.answer(
+            f"🎁 <b>Тебе подарок от друга: −{REF_FRIEND_PERCENT}% на первый эдит</b>\n"
+            f"Промокод: <code>{ref_promo}</code>\n"
+            "<i>Вставь его при оформлении заказа в приложении.</i>",
+            parse_mode="HTML",
+        )
+
+
+@router.callback_query(F.data == "menu_ref")
+async def cb_menu_ref(callback: CallbackQuery, bot: Bot):
+    await callback.answer()
+    uid = callback.from_user.id
+    code = ensure_ref_promo(uid)
+    username = bot_info.get("username")
+    link = f"https://t.me/{username}?start=ref_{uid}" if username else ""
+    mine = [v for v in referrers.values() if v.get("by") == uid]
+    text = (
+        "🎁 <b>Приведи друга — получи скидку</b>\n\n"
+        f"Другу: <b>−{REF_FRIEND_PERCENT}%</b> на первый эдит\n"
+        f"Тебе: <b>−{REF_REWARD_PERCENT}%</b>, когда он получит свой эдит\n\n"
+        f"Твой промокод: <code>{code}</code>\n"
+        + (f"Твоя ссылка: {esc(link)}\n" if link else "")
+        + (f"\n👥 Пришло друзей: {len(mine)} · 🎉 с наградой: {sum(1 for v in mine if v.get('done'))}" if mine else "")
+    )
+    rows = []
+    if link:
+        share = f"https://t.me/share/url?url={quote(link)}&text={quote('Эдиты для твоей техники 🖤 Держи −10% на первый заказ')}"
+        rows.append([btn("📤 Отправить другу", url=share, style="primary")])
+    rows.append([btn("🏠 Главное меню", "menu_home")])
+    await bot.send_message(uid, text, reply_markup=kb(rows), parse_mode="HTML", disable_web_page_preview=True)
+    await leave_screen(callback)
 
 
 @router.callback_query(F.data == "menu_home")
@@ -1746,7 +1910,7 @@ async def cancel_draft(bot: Bot, user_id: int):
     await bot.send_message(
         user_id,
         "✖ <b>Заявка отменена</b>",
-        reply_markup=kb([[order_app_btn()]]),
+        reply_markup=back_to_menu_kb(),
         parse_mode="HTML",
     )
 
@@ -1880,7 +2044,8 @@ def next_step_text(order) -> str:
     if order["dev_id"] is None:
         return "👉 Возьми заказ"
     if stage <= 2:
-        return "👉 Сделай превью и нажми «🎬 Отправить превью»"
+        due = f" · срок {fmt_due(order['due'])}" if order.get("due") else ""
+        return "👉 Сделай превью и нажми «🎬 Отправить превью»" + due
     if stage == 3:
         return "👉 Жди оплату. Деньги пришли — нажми «💰 Оплата получена»"
     if stage == 4:
@@ -1911,6 +2076,8 @@ def build_topic_text(order) -> str:
         lines.append(f"👨‍💻 {mention(order['dev_id'], name)}")
     else:
         lines.append("🟢 Свободен")
+    if order.get("due") and stage <= 2 and order["status"] == "active":
+        lines.append(f"⏰ Превью до <b>{fmt_due(order['due'])}</b>")
     if order.get("app"):
         brief = "\n".join(esc(line) for line in app_lines(order["app"]))
         lines.append(f"<blockquote>{brief}</blockquote>")
@@ -2098,9 +2265,12 @@ def panel_rows(order, upload=None):
         rows = [[(P_FINAL, "success")]]
     else:
         rows = [[(P_DONE, "success")], [(P_FINAL2, None)]]
-    rows.append([(P_APP, "primary")] if WEBAPP_URL else [])
-    rows.append([(P_XFER, None), (P_INFO, None)])
-    rows.append([(P_CLOSE, "danger")])
+    extra = [(P_APP, "primary")] if WEBAPP_URL else []
+    if stage <= 2:
+        extra.append((P_DUE, None))
+    rows.append(extra)
+    rows.append([(P_TPL, None), (P_INFO, None)])
+    rows.append([(P_XFER, None), (P_CLOSE, "danger")])
     rows = [r for r in rows if r]
     return rows
 
@@ -2303,6 +2473,39 @@ async def finalize_client_status(bot: Bot, order, text: str, markup=None) -> boo
     except Exception:
         pass
     return False
+
+
+async def send_final_notice(bot: Bot, order, text: str, markup=None) -> bool:
+    """Итог по заказу (завершён / отменён / закрыт) — ОДНО сообщение у клиента и под ним
+    только кнопка «Главное меню». Старый статус заменяется (удаляется), поэтому «Заказ
+    закрыт» дважды больше не пишется. Превью и файлы в чате остаются."""
+    uid = order["user_id"]
+    old_id = order.get("status_msg_id")
+    old_is_text = bool(order.get("status_text"))
+    try:
+        sent = await tg_call(
+            bot.send_message,
+            chat_id=uid,
+            text=text,
+            reply_markup=markup or back_to_menu_kb(),
+            parse_mode="HTML",
+        )
+    except Exception:
+        logging.exception("Не удалось отправить итог клиенту (заказ №%s)", order["no"])
+        # запасной путь: превращаем прежний статус в итог
+        return await finalize_client_status(bot, order, text, markup or back_to_menu_kb())
+    order["status_msg_id"] = sent.message_id  # итог остаётся в чате как запись о заказе
+    order["status_text"] = True
+    save_state()
+    if old_id:
+        if old_is_text:
+            await safe_delete_msg(bot, uid, old_id)
+        else:  # старый статус из прошлой версии мог нести превью — убираем только кнопки
+            try:
+                await bot.edit_message_reply_markup(chat_id=uid, message_id=old_id, reply_markup=None)
+            except Exception:
+                pass
+    return True
 
 
 async def push_client_status(bot: Bot, order, media=None):
@@ -2578,15 +2781,12 @@ async def act_client_cancel(bot: Bot, order, on_ok=None):
 
 
 async def after_client_cancel(bot: Bot, order):
-    """После отмены клиентом: статус превращается в итог, файлы остаются, тема в группе удаляется."""
+    """После отмены клиентом: одно сообщение «отменён» с кнопкой «Главное меню»,
+    файлы остаются, тема в группе удаляется."""
     await log_history(bot, order, "отменён клиентом")
-    text = f"✖ <b>Заказ №{order['no']} отменён</b>\nЖдём тебя снова 🖤"
-    markup = kb([[order_app_btn()]])
-    if not await finalize_client_status(bot, order, text, markup):
-        try:
-            await bot.send_message(order["user_id"], text, reply_markup=markup, parse_mode="HTML")
-        except Exception:
-            logging.exception("Не удалось сообщить клиенту об отмене (заказ №%s)", order["no"])
+    await send_final_notice(
+        bot, order, f"✖ <b>Заказ №{order['no']} отменён</b>\nЖдём тебя снова 🖤"
+    )
     try:
         await bot.delete_forum_topic(chat_id=WORK_GROUP_ID, message_thread_id=order["thread_id"])
     except Exception:
@@ -3092,28 +3292,30 @@ async def complete_order(bot: Bot, order, by: str):
     if order["status"] != "active":
         return
     finish_order(order, "done")
-    user_id = order["user_id"]
-    await finalize_client_status(
-        bot, order, f"✅ <b>Заказ №{order['no']} завершён</b> · {esc(str(pay_amount(order)))} ₽"
+    text = (
+        f"✅ <b>Ваш заказ №{order['no']} завершён</b> · {esc(str(pay_amount(order)))} ₽\n"
+        "Спасибо, что выбрал CortexEdits 🖤\n\n"
+        "⭐ Оставь отзыв — это займёт полминуты."
     )
-    try:
-        await bot.send_message(
-            user_id,
-            f"🖤 <b>Заказ №{order['no']} завершён</b>\nСпасибо, что выбрал CortexEdits."
-            + ("\nС наступающим! 🎄" if new_year_line() else ""),
-            reply_markup=kb([
-                [app_btn("⭐ Оставить отзыв", f"review_{order['no']}", style="success") if WEBAPP_URL
-                 else btn("⭐ Оставить отзыв", url=SUPPORT_URL, style="success")],
-                social_row(),
-                [order_app_btn()],
-            ]),
-            parse_mode="HTML",
-        )
-    except Exception:
-        logging.exception("Не удалось отправить просьбу об отзыве (заказ №%s)", order["no"])
+    if new_year_line():
+        text += "\n🎄 С наступающим!"
+    review_btn = (
+        app_btn("⭐ Оставить отзыв", f"review_{order['no']}", style="success")
+        if WEBAPP_URL
+        else btn("⭐ Оставить отзыв", url=SUPPORT_URL, style="success")
+    )
+    rows = [[review_btn]]
+    if order.get("dev_id") and not requisites_problem(order["dev_id"]):
+        rows.append([btn("💛 Поблагодарить исполнителя", f"c_tip_{order['no']}")])
+    rows.append([btn("🏠 Главное меню", "menu_home")])
+    await send_final_notice(bot, order, text, kb(rows))
     await refresh_topic_card(bot, order)
     await send_panel(bot, order, note=f"✅ <b>Заказ завершён</b> · {esc(by)}")
     await log_history(bot, order, f"завершён · {esc(by)}")
+    try:
+        await reward_referrer(bot, order)
+    except Exception:
+        logging.exception("Ошибка награды за друга (заказ №%s)", order["no"])
 
 
 async def safe_delete_msg(bot: Bot, chat_id: int, message_id: int):
@@ -3372,6 +3574,23 @@ async def handle_panel_label(message: Message, bot: Bot, order, label: str) -> b
                 await temp_notice(
                     bot, thread_id, f"🔁 Кому передать заказ №{no}?", markup=kb(rows), ttl=120
                 )
+        elif label == P_DUE:
+            err = assignee_error(order, dev_id)
+            if not err and order["stage"] > 2:
+                err = "Срок задают до отправки превью"
+            if not err:
+                now_due = f"\nСейчас: {fmt_due(order['due'])}" if order.get("due") else "\nСрок не задан — клиент его не увидит."
+                await temp_notice(
+                    bot, thread_id, f"⏰ Когда будет готово превью по заказу №{no}?{now_due}",
+                    markup=due_kb(order), ttl=60,
+                )
+        elif label == P_TPL:
+            err = assignee_error(order, dev_id)
+            if not err:
+                await temp_notice(
+                    bot, thread_id, "💬 Быстрый ответ клиенту — выбери, что отправить:",
+                    markup=tpl_kb(order), ttl=60,
+                )
         elif label == P_CLOSE:
             err = close_error(order, dev_id)
             if not err:
@@ -3607,6 +3826,206 @@ async def act_release(bot: Bot, order, actor_id: int, on_ok=None):
     return None
 
 
+# --- срок готовности ---
+
+
+def due_kb(order):
+    no = order["no"]
+    names = ("Сегодня", "Завтра", "Послезавтра", "Через 3 дня")
+    rows = [[btn(f"{n} · {fmt_due(due_ts(i))}", f"d_due_{no}_{i}")] for i, n in enumerate(names)]
+    rows.append([btn("🚫 Без срока", f"d_due_{no}_x"), btn("✖ Закрыть", f"d_due_{no}_c")])
+    return kb(rows)
+
+
+@router.callback_query(F.data.startswith("d_due_"))
+async def d_due(callback: CallbackQuery, bot: Bot):
+    parts = callback.data.split("_")
+    order = await dev_guard_assignee(callback, int(parts[2]))
+    if not order:
+        return
+    if parts[3] == "c":
+        await safe_delete(callback.message)
+        await callback.answer()
+        return
+
+    async def confirmed():
+        await callback.answer("Срок сохранён ⏰")
+        await safe_delete(callback.message)
+
+    err = await act_set_due(bot, order, callback.from_user.id, parts[3], on_ok=confirmed)
+    if err:
+        await callback.answer(err, show_alert=True)
+
+
+@locked
+async def act_set_due(bot: Bot, order, dev_id: int, opt: str, on_ok=None):
+    """Срок готовности превью. Не задан — клиент ничего не видит и напоминаний нет."""
+    err = assignee_error(order, dev_id)
+    if err:
+        return err
+    if order["stage"] > 2:
+        return "Срок задают до отправки превью"
+    if opt == "x":
+        order.pop("due", None)
+        note, plain_note = "⏰ Срок снят", "срок снят"
+    else:
+        try:
+            ts = due_ts(int(opt))
+        except ValueError:
+            return "Неизвестный срок"
+        if ts - now_ts() < 3600:
+            return "Сегодня уже не успеть — выбери «Завтра»"
+        order["due"] = ts
+        note = f"⏰ Превью будет готово к <b>{fmt_due(ts)}</b>"
+        plain_note = f"срок: {fmt_due(ts)}"
+    order.pop("due_soon", None)
+    order.pop("due_late", None)
+    order["updated"] = now_ts()
+    save_state()
+    await run_hook(on_ok)
+    await refresh_topic_card(bot, order)
+    await send_panel(bot, order, note=note)
+    await log_history(bot, order, plain_note)
+    await safe_push_client_status(bot, order)
+    return None
+
+
+async def ping_due_orders(bot: Bot):
+    """Исполнителю — за несколько часов до срока и один раз, если срок вышел."""
+    now = now_ts()
+    for order in list(orders.values()):
+        due = order.get("due")
+        if order["status"] != "active" or not due or order["stage"] > 2 or not order.get("dev_id"):
+            continue
+        left = due - now
+        who = mention(order["dev_id"], order.get("dev_name") or "исполнитель")
+        if left < 0 and not order.get("due_late"):
+            order["due_late"] = order["due_soon"] = True
+            text = f"🔥 {who}, срок по заказу №{order['no']} ({fmt_due(due)}) вышел — отправь превью или поменяй срок."
+        elif 0 <= left < DUE_SOON and not order.get("due_soon"):
+            order["due_soon"] = True
+            text = f"⏰ {who}, по заказу №{order['no']} срок {fmt_due(due)} — осталось около {max(1, int(left // 3600))} ч."
+        else:
+            continue
+        save_state()
+        try:
+            await bot.send_message(WORK_GROUP_ID, text, message_thread_id=order["thread_id"], parse_mode="HTML")
+        except Exception:
+            logging.exception("Не удалось напомнить о сроке (заказ №%s)", order["no"])
+
+
+# --- быстрые ответы ---
+
+
+def tpl_kb(order):
+    no = order["no"]
+    rows = [[btn(label, f"d_tpl_{no}_{i}")] for i, (label, _) in enumerate(TEMPLATES)]
+    rows.append([btn("✖ Закрыть", f"d_tpl_{no}_c")])
+    return kb(rows)
+
+
+@router.callback_query(F.data.startswith("d_tpl_"))
+async def d_tpl(callback: CallbackQuery, bot: Bot):
+    parts = callback.data.split("_")
+    order = await dev_guard_assignee(callback, int(parts[2]))
+    if not order:
+        return
+    if parts[3] == "c":
+        await safe_delete(callback.message)
+        await callback.answer()
+        return
+    try:
+        idx = int(parts[3])
+        label, text = TEMPLATES[idx]
+    except (ValueError, IndexError):
+        await callback.answer("Шаблон не найден", show_alert=True)
+        return
+    err = await act_template(bot, order, callback.from_user.id, text)
+    if err:
+        await callback.answer(err, show_alert=True)
+        return
+    await callback.answer("Отправлено ✅")
+    await safe_delete(callback.message)
+    await temp_notice(bot, order["thread_id"], f"💬 Клиенту отправлено: {esc(label)}", ttl=10)
+
+
+@locked
+async def act_template(bot: Bot, order, dev_id: int, text: str):
+    err = assignee_error(order, dev_id)
+    if err:
+        return err
+    try:
+        await tg_call(bot.send_message, chat_id=order["user_id"], text=text)
+    except Exception:
+        logging.exception("Не удалось отправить шаблон клиенту (заказ №%s)", order["no"])
+        return "⚠️ Не удалось доставить сообщение клиенту."
+    touch_order(order)
+    mark_message(order, "dev")
+    return None
+
+
+# --- чаевые ---
+
+
+async def offer_tip(bot: Bot, order):
+    """После отзыва: предложение поблагодарить исполнителя (один раз)."""
+    dev_id = order.get("dev_id")
+    if not dev_id or order.get("tip_offered") or requisites_problem(dev_id):
+        return
+    order["tip_offered"] = True
+    save_state()
+    await bot.send_message(
+        order["user_id"],
+        "🖤 <b>Спасибо за отзыв!</b>\nЕсли хочется — можно поблагодарить исполнителя.",
+        reply_markup=kb([[btn("💛 Поблагодарить исполнителя", f"c_tip_{order['no']}")],
+                         [btn("🏠 Главное меню", "menu_home")]]),
+        parse_mode="HTML",
+    )
+
+
+@router.callback_query(F.data.startswith("c_tip_"))
+async def c_tip(callback: CallbackQuery, bot: Bot):
+    order = orders.get(int(callback.data.split("_")[2]))
+    if not order or order["user_id"] != callback.from_user.id or order["status"] != "done" or not order.get("dev_id"):
+        await callback.answer("Сейчас это недоступно", show_alert=True)
+        return
+    dev_id = order["dev_id"]
+    if requisites_problem(dev_id):
+        await callback.answer("Исполнитель пока не принимает чаевые", show_alert=True)
+        return
+    await callback.answer()
+    text = (
+        "💛 <b>Спасибо исполнителю</b>\n"
+        "Чаевые — по желанию, любая сумма. Переведи по реквизитам и нажми кнопку ниже.\n\n"
+        + "\n".join(requisites_lines(dev_requisites[dev_id]))
+    )
+    await bot.send_message(
+        callback.from_user.id, text, parse_mode="HTML",
+        reply_markup=kb([[btn("✅ Я отправил(а)", f"c_tipdone_{order['no']}", style="success")],
+                         [btn("🏠 Главное меню", "menu_home")]]),
+    )
+
+
+@router.callback_query(F.data.startswith("c_tipdone_"))
+async def c_tip_done(callback: CallbackQuery, bot: Bot):
+    order = orders.get(int(callback.data.split("_")[2]))
+    if not order or order["user_id"] != callback.from_user.id or not order.get("dev_id"):
+        await callback.answer("Сейчас это недоступно", show_alert=True)
+        return
+    if order.get("tip_claim"):
+        await callback.answer("Уже передали исполнителю — спасибо! 🖤", show_alert=True)
+        return
+    order["tip_claim"] = now_ts()
+    save_state()
+    await callback.answer("Спасибо! Передал исполнителю 🖤", show_alert=True)
+    try:
+        await bot.send_message(
+            order["dev_id"], f"💛 Клиент по заказу №{order['no']} отметил, что отправил чаевые — проверь поступление."
+        )
+    except Exception:
+        logging.info("Не удалось уведомить исполнителя %s о чаевых", order["dev_id"])
+
+
 # --- закрытие заказа / удаление темы ---
 
 
@@ -3676,18 +4095,13 @@ async def act_close(bot: Bot, order, actor, on_ok=None):
         text = (
             f"✖ <b>Заказ №{order['no']} закрыт</b>\n"
             "Всё, что мы тебе отправили, осталось в этом чате."
-            + ("\nЕсли уже платил(а) — напиши в поддержку, всё решим." if paid_stage else "")
-        )
-        await finalize_client_status(bot, order, text)
-        try:
-            await bot.send_message(
-                order["user_id"],
-                text,
-                reply_markup=kb([[order_app_btn()], [btn("🛠 Поддержка", url=SUPPORT_URL)]]),
-                parse_mode="HTML",
+            + (
+                f"\nЕсли уже платил(а) — напиши в поддержку {esc(SUPPORT_USERNAME)}, всё решим."
+                if paid_stage
+                else ""
             )
-        except Exception:
-            pass
+        )
+        await send_final_notice(bot, order, text)
 
     await run_hook(on_ok)
     try:
@@ -3940,6 +4354,114 @@ async def on_added_somewhere(event: ChatMemberUpdated, bot: Bot):
                 logging.exception("Не удалось выйти из чата %s", event.chat.id)
 
 
+def has_review_core(order) -> bool:
+    no = order["no"]
+    return bool(order.get("review")) or no in reviews or no in deleted_reviews
+
+
+async def suggest_review_post(bot: Bot, record: dict):
+    """Отзыв на 5 звёзд с текстом — предлагаем владельцу выложить его в канал одной кнопкой."""
+    comment = (record.get("comment") or "").strip()
+    if int(record.get("stars", 0)) < 5 or not comment:
+        return
+    thread = service_topics.get("notes")
+    no = record["no"]
+    await bot.send_message(
+        WORK_GROUP_ID,
+        f"⭐⭐⭐⭐⭐ <b>Отзыв на заказ №{no}</b>\n<blockquote>{esc(comment)}</blockquote>\n"
+        "Опубликовать в канале? (только имя, без юзернейма)",
+        message_thread_id=thread,
+        reply_markup=kb([[btn("📢 Опубликовать", f"d_pubrev_{no}", style="success"),
+                          btn("✖ Не нужно", f"d_pubno_{no}")]]),
+        parse_mode="HTML",
+        disable_notification=True,
+    )
+
+
+@router.callback_query(F.data.startswith("d_pubno_"))
+async def d_pub_no(callback: CallbackQuery):
+    if not is_owner(callback.from_user.id):
+        await callback.answer("Только владелец", show_alert=True)
+        return
+    await callback.answer()
+    await safe_delete(callback.message)
+
+
+@router.callback_query(F.data.startswith("d_pubrev_"))
+async def d_pub_review(callback: CallbackQuery, bot: Bot):
+    if not is_owner(callback.from_user.id):
+        await callback.answer("Только владелец", show_alert=True)
+        return
+    record = reviews.get(int(callback.data.split("_")[2]))
+    if not record:
+        await callback.answer("Отзыв не найден", show_alert=True)
+        return
+    if record.get("published"):
+        await callback.answer("Уже опубликован", show_alert=True)
+        return
+    name = esc((record.get("name") or "Клиент").split()[0])
+    username = bot_info.get("username")
+    post = (
+        "⭐⭐⭐⭐⭐\n\n"
+        f"«{esc(record.get('comment', ''))}»\n\n"
+        f"— {name}, заказ №{record['no']} 🖤\n\nХочешь такой же эдит? 👇"
+    )
+    try:
+        await bot.send_message(
+            CHANNEL_CHAT, post, parse_mode="HTML",
+            reply_markup=kb([[btn("🎬 Заказать эдит", url=f"https://t.me/{username}")]]) if username else None,
+        )
+    except Exception:
+        logging.exception("Не удалось опубликовать отзыв в канале")
+        await callback.answer("Не вышло — бот должен быть админом канала", show_alert=True)
+        return
+    record["published"] = True
+    save_reviews()
+    await callback.answer("Опубликовано ✅")
+    try:
+        await callback.message.edit_text("✅ Отзыв опубликован в канале", reply_markup=None)
+    except Exception:
+        pass
+
+
+async def remind_review(bot: Bot, order):
+    """Один раз напоминает про отзыв через сутки после завершения заказа."""
+    order["review_reminded"] = True
+    save_state()
+    await bot.send_message(
+        order["user_id"],
+        f"🖤 <b>Как тебе эдит по заказу №{order['no']}?</b>\nОценка — полминуты, а нам очень помогает.",
+        reply_markup=kb([[app_btn("⭐ Оставить отзыв", f"review_{order['no']}", style="success")]]),
+        parse_mode="HTML",
+    )
+
+
+async def daily_backup(bot: Bot):
+    """Раз в сутки: владельцу в личку — файл состояния и короткий итог за сутки."""
+    today = day_key()
+    if backup_info["day"] == today or datetime.now(TZ).hour < BACKUP_HOUR:
+        return
+    backup_info["day"] = today
+    save_state(durable=True)
+    since = now_ts() - 86400
+    new = [o for o in orders.values() if o.get("created", 0) > since]
+    done = [o for o in orders.values() if o["status"] == "done" and o.get("updated", 0) > since]
+    active = [o for o in orders.values() if o["status"] == "active"]
+    free = [o for o in active if o.get("dev_id") is None]
+    caption = (
+        f"📦 Бэкап · {today}\n"
+        f"За сутки: новых заказов {len(new)}, завершено {len(done)} на {sum(price_int(o) for o in done)} ₽\n"
+        f"Сейчас в работе: {len(active)} (свободных: {len(free)})\n"
+        f"Друзей по ссылкам: {len(referrers)}"
+    )
+    try:
+        await bot.send_document(
+            OWNER_ID, FSInputFile(STATE_FILE, filename=f"bot_state-{today}.json"), caption=caption
+        )
+    except Exception:
+        logging.exception("Не удалось отправить бэкап владельцу")
+
+
 PAY_REMIND_AFTER = 12 * 3600  # через сколько молчания напомнить про оплату после превью
 DRAFT_REMIND_AFTER = 90 * 60  # заявка без «Готово» — напомнить клиенту
 NEW_ORDER_PING_AFTER = 20 * 60  # заказ никто не взял — пнуть исполнителей
@@ -3967,7 +4489,7 @@ async def ping_stuck_orders(bot: Bot):
         text = None
         if order["stage"] == 1 and not order.get("nudged"):
             if now - order.get("created", now) > NEW_ORDER_PING_AFTER:
-                text = f"⏰ <b>Заказ №{order['no']} ждёт исполнителя</b> уже {(now - order['created']) // 60} мин."
+                text = f"⏰ <b>Заказ №{order['no']} ждёт исполнителя</b> уже {int((now - order['created']) // 60)} мин."
         elif order["stage"] in (2, 3) and not order.get("nudged"):
             if now - order.get("updated", now) > STALE_ORDER_PING_AFTER:
                 who = mention(order["dev_id"], order.get("dev_name") or "исполнитель") if order.get("dev_id") else "команда"
@@ -4011,6 +4533,18 @@ async def cleanup_loop(bot: Bot):
                     except Exception:
                         d["reminded"] = True
             await ping_stuck_orders(bot)
+            await daily_backup(bot)
+            await ping_due_orders(bot)
+            if WEBAPP_URL:
+                for order in [
+                    o for o in orders.values()
+                    if o["status"] == "done" and not o.get("review_reminded") and not has_review_core(o)
+                    and REVIEW_REMIND_AFTER < now_ts() - o.get("updated", 0) < REVIEW_REMIND_UNTIL
+                ]:
+                    try:
+                        await remind_review(bot, order)
+                    except Exception:
+                        order["review_reminded"] = True  # клиент закрыл бота — не пристаём
             mono = time.monotonic()
             for key in [k for k, t in last_hint.items() if mono - t > 3600]:
                 last_hint.pop(key, None)

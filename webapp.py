@@ -15,6 +15,7 @@ import os
 import random
 import re
 import time
+from datetime import datetime
 from collections import deque
 from urllib.parse import parse_qsl
 
@@ -300,6 +301,8 @@ def create_app(core, bot) -> web.Application:
             hint = "Ждём, пока исполнитель возьмёт заказ. Уточнения — кнопка «Написать исполнителю»."
         elif active and stage == 2:
             hint = "Делаем эдит. Вопросы и уточнения — в чат с ботом."
+            if order.get("due"):
+                hint += f" Превью будет готово к {core.fmt_due(order['due'])}."
         elif claimed:
             hint = "Ты отметил(а) оплату — исполнитель проверяет перевод."
         elif active and stage == 3:
@@ -573,6 +576,14 @@ def create_app(core, bot) -> web.Application:
         if comment:
             text += f" — {core.esc(comment)}"
         await core.log_history(bot, order, text)
+        try:
+            await core.suggest_review_post(bot, record)
+        except Exception:
+            logging.exception("Не удалось предложить отзыв для канала")
+        try:
+            await core.offer_tip(bot, order)
+        except Exception:
+            logging.exception("Не удалось предложить чаевые (заказ №%s)", order["no"])
         return ok(message="Спасибо за отзыв!")
 
     async def clear_my_history(request):
@@ -791,13 +802,16 @@ def create_app(core, bot) -> web.Application:
                 "Открой тему заказа и скинь туда файлы — клиенту они пока не уходят. "
                 "Потом вернись сюда и нажми «Отправить клиенту»."
             )
-        return {
+        text = {
             1: "Сделай превью и нажми «Загрузить превью».",
             2: "Сделай превью и нажми «Загрузить превью».",
             3: "Ждём оплату. Деньги пришли — нажми «Оплата получена».",
             4: "Оплачено. Загрузи готовый файл.",
             5: "Файл у клиента. Всё готово — заверши заказ.",
         }[order["stage"]]
+        if order.get("due") and order["stage"] <= 2:
+            text += f" Срок: {core.fmt_due(order['due'])} (меняется в боте: ⏰ Срок готовности)."
+        return text
 
     async def order_detail(request):
         user = staff(request)
@@ -928,18 +942,34 @@ def create_app(core, bot) -> web.Application:
             raise ApiError(plain(error), 409)
         return ok(message=message)
 
+    def money_of(items) -> int:
+        return sum(core.price_int(o) for o in items)
+
+    def stars_of(items):
+        vals = [core.reviews[o["no"]]["stars"] for o in items if o["no"] in core.reviews]
+        return (sum(vals) / len(vals), len(vals)) if vals else (0.0, 0)
+
+    def day_start() -> float:
+        return datetime.now(core.TZ).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+
     def stats_for(user) -> dict:
+        """Личная статистика исполнителя: деньги по периодам, что в работе, оценка."""
+        now = core.now_ts()
         allo = list(core.orders.values())
-        done = [o for o in allo if o["status"] == "done"]
-        mine = [o for o in done if o.get("dev_id") == user.id]
-        week = [o for o in mine if core.now_ts() - o.get("updated", 0) <= 7 * 86400]
+        done = [o for o in allo if o["status"] == "done" and o.get("dev_id") == user.id]
         working = [o for o in allo if o["status"] == "active" and o.get("dev_id") == user.id]
-        total = lambda items: sum(core.price_int(o) for o in items)  # noqa: E731
+        today = [o for o in done if o.get("updated", 0) >= day_start()]
+        week = [o for o in done if now - o.get("updated", 0) <= 7 * 86400]
+        month = [o for o in done if now - o.get("updated", 0) <= 30 * 86400]
+        avg, n = stars_of(done)
         cards = [
-            {"label": "Мои выданные", "value": len(mine)},
-            {"label": "Мой доход", "value": f"{total(mine)} ₽"},
-            {"label": "За 7 дней", "value": f"{len(week)} · {total(week)} ₽"},
-            {"label": "В работе", "value": len(working)},
+            {"label": "Сегодня", "value": f"{money_of(today)} ₽", "hint": f"выдано заказов: {len(today)}"},
+            {"label": "7 дней", "value": f"{money_of(week)} ₽", "hint": f"выдано заказов: {len(week)}"},
+            {"label": "30 дней", "value": f"{money_of(month)} ₽", "hint": f"выдано заказов: {len(month)}"},
+            {"label": "Всего", "value": f"{money_of(done)} ₽", "hint": f"выдано заказов: {len(done)}"},
+            {"label": "Сейчас в работе", "value": len(working),
+             "hint": f"ждут оплату: {sum(1 for o in working if o['stage'] == 3)}"},
+            {"label": "Моя оценка", "value": f"★ {avg:.1f}" if n else "—", "hint": f"отзывов: {n}"},
         ]
         return {"cards": cards}
 
@@ -1038,12 +1068,16 @@ def create_app(core, bot) -> web.Application:
         base = core.stats_base["ts"]
         allo = [o for o in core.orders.values() if (o.get("created") or 0) >= base]
         now = core.now_ts()
+        money = money_of
+        done_all = [o for o in allo if o["status"] == "done"]
+        cancelled = [o for o in allo if o["status"] == "cancelled"]
+        active = [o for o in allo if o["status"] == "active"]
 
-        def money(items):
-            return sum(core.price_int(o) for o in items)
+        def avg_check(items):
+            return f"{money(items) // len(items)} ₽" if items else "—"
 
         periods = []
-        for label, days in (("24 часа", 1), ("7 дней", 7), ("30 дней", 30), ("С сброса" if core.stats_base["ts"] else "Всё время", None)):
+        for label, days in (("24 часа", 1), ("7 дней", 7), ("30 дней", 30), ("С сброса" if base else "Всё время", None)):
             def recent(o, field):
                 return days is None or now - o.get(field, 0) <= days * 86400
 
@@ -1054,6 +1088,7 @@ def create_app(core, bot) -> web.Application:
                 len(done),
                 sum(1 for o in allo if o["status"] == "cancelled" and recent(o, "updated")),
                 f"{money(done)} ₽",
+                avg_check(done),
             ])
 
         tariffs = []
@@ -1072,10 +1107,31 @@ def create_app(core, bot) -> web.Application:
                 row["done"].append(o)
             else:
                 row["work"] += 1
-        executors = [
-            [r["name"], len(r["done"]), r["work"], f"{money(r['done'])} ₽"]
-            for r in sorted(team.values(), key=lambda r: -len(r["done"]))
+        executors = []
+        for r in sorted(team.values(), key=lambda r: -len(r["done"])):
+            avg, n = stars_of(r["done"])
+            executors.append([r["name"], len(r["done"]), r["work"], f"{money(r['done'])} ₽",
+                              f"★ {avg:.1f} ({n})" if n else "—"])
+
+        total = len(allo)
+
+        def reached(k):
+            return sum(1 for o in allo if o["stage"] >= k or o["status"] == "done")
+
+        funnel = [
+            [name, n, f"{round(100 * n / total)}%" if total else "—"]
+            for name, n in (
+                ("Заявок", total), ("Взято в работу", reached(2)), ("Превью отправлено", reached(3)),
+                ("Оплачено", reached(4)), ("Файл выдан", reached(5)),
+            )
         ]
+
+        today = [o for o in done_all if o.get("updated", 0) >= day_start()]
+        week = [o for o in done_all if now - o.get("updated", 0) <= 7 * 86400]
+        month = [o for o in done_all if now - o.get("updated", 0) <= 30 * 86400]
+        finished = len(done_all) + len(cancelled)
+        avg_all, n_all = stars_of(done_all)
+        by_client = sum(1 for o in cancelled if o.get("cancelled_by") == "client")
 
         rows = []
         for o in sorted((o for o in allo if not o.get("hidden_admin")),
@@ -1101,13 +1157,22 @@ def create_app(core, bot) -> web.Application:
 
         return {
             "totals": [
-                {"label": "Всего заказов", "value": len(allo)},
-                {"label": "Активных", "value": sum(1 for o in allo if o["status"] == "active")},
-                {"label": "Сумма выданных",
-                 "value": f"{money([o for o in allo if o['status'] == 'done'])} ₽"},
-                {"label": "Запускали бота", "value": len(core.known_users)},
-                {"label": "Отзывов", "value": len(core.reviews)},
+                {"label": "Выручка сегодня", "value": f"{money(today)} ₽", "hint": f"выдано заказов: {len(today)}"},
+                {"label": "Выручка за 7 дней", "value": f"{money(week)} ₽", "hint": f"выдано заказов: {len(week)}"},
+                {"label": "Выручка за 30 дней", "value": f"{money(month)} ₽", "hint": f"выдано заказов: {len(month)}"},
+                {"label": "Средний чек", "value": avg_check(done_all), "hint": "по выданным заказам"},
+                {"label": "Сейчас в работе", "value": len(active),
+                 "hint": f"ждут исполнителя: {sum(1 for o in active if o.get('dev_id') is None)}"},
+                {"label": "Доводим до выдачи",
+                 "value": f"{round(100 * len(done_all) / finished)}%" if finished else "—",
+                 "hint": f"выдано {len(done_all)}, отменено {len(cancelled)}"},
+                {"label": "Отмены", "value": f"{by_client} / {len(cancelled) - by_client}", "hint": "клиент / команда"},
+                {"label": "Оценка клиентов", "value": f"★ {avg_all:.1f}" if n_all else "—", "hint": f"отзывов: {len(core.reviews)}"},
+                {"label": "Запускали бота", "value": len(core.known_users),
+                 "hint": f"пришло по ссылкам друзей: {len(core.referrers)}"},
+                {"label": "Чаевые", "value": sum(1 for o in allo if o.get("tip_claim")), "hint": "клиентов отметили перевод"},
             ],
+            "funnel": funnel,
             "periods": periods,
             "tariffs": tariffs,
             "executors": executors,
@@ -1121,6 +1186,7 @@ def create_app(core, bot) -> web.Application:
              "max_uses": p.get("max_uses", 0),
              "until": core.fmt_ts(p["expires"]).split(" ")[0] if p.get("expires") else ""}
             for code, p in sorted(core.promos.items())
+            if not (p.get("ref_owner") or p.get("only_for"))  # личные промокоды друзей не засоряют список
         ]
 
     async def promo_add(request):
@@ -1140,7 +1206,7 @@ def create_app(core, bot) -> web.Application:
         max_uses = to_int(data.get("max_uses") or 0, "лимит")
         if not 0 <= max_uses <= 100000:
             raise ApiError("Лимит использований: от 0 (без лимита) до 100000")
-        if len(core.promos) >= 200:
+        if sum(1 for p in core.promos.values() if not (p.get("ref_owner") or p.get("only_for"))) >= 200:
             raise ApiError("Слишком много промокодов — удали ненужные", 409)
         core.promos[code] = {"percent": percent, "max_uses": max_uses, "used": 0, "users": []}
         core.save_state()
