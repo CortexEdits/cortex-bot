@@ -81,7 +81,7 @@ MSG_OTHER_DEV = "⚠️ Заказ закреплён за другим испо
 CHANNEL_URL = "https://t.me/CortexEdits_off"  # наш канал с новостями и обновлениями
 NY_PROMO_CODE = "NY2027"  # новогодний промокод (создаётся сам при запуске)
 NY_PROMO_PERCENT = 10
-NY_PROMO_UNTIL = datetime(2027, 1, 10, 23, 59, 59).timestamp()  # действует до 10 января включительно
+NY_PROMO_UNTIL = datetime(2027, 1, 10, 23, 59, 59, tzinfo=timezone(timedelta(hours=3))).timestamp()  # действует до 10 января включительно
 TIKTOK_URL = os.getenv("TIKTOK_URL", "").strip()  # ссылка на наш TikTok (если пусто — кнопки нет)
 
 # --- Мини-приложение ---
@@ -1031,6 +1031,9 @@ def seed_promos():
         promos[NY_PROMO_CODE] = {
             "percent": NY_PROMO_PERCENT, "max_uses": 0, "used": 0, "users": [], "expires": NY_PROMO_UNTIL,
         }
+        save_state()
+    elif promos[NY_PROMO_CODE].get("expires") != NY_PROMO_UNTIL:
+        promos[NY_PROMO_CODE]["expires"] = NY_PROMO_UNTIL  # уже созданный код — тоже по московскому времени
         save_state()
 
 
@@ -2449,6 +2452,9 @@ async def create_order(bot: Bot, user, price, app=None) -> dict:
             used = promos[promo["code"]]
             used["used"] = used.get("used", 0) + 1
             used.setdefault("users", []).append(user.id)
+            owner = used.get("ref_owner")  # друг ввёл код вручную, не по ссылке — награду всё равно засчитаем
+            if owner and str(user.id) not in referrers and owner != user.id:
+                referrers[str(user.id)] = {"by": owner, "done": False}
         user_active[user.id] = no
         thread_order[thread_id] = no
         save_state()
@@ -2576,6 +2582,13 @@ def finish_order(order, status: str):
     """Закрывает заказ (done / cancelled): убирает его из активных."""
     order["status"] = status
     order["updated"] = now_ts()
+    if status == "cancelled" and order.get("promo") and not order.get("promo_refunded") and order["stage"] < 4:
+        promo = promos.get(order["promo"])  # заказ не состоялся — промокод снова можно использовать
+        if promo:
+            promo["used"] = max(0, promo.get("used", 0) - 1)
+            if order["user_id"] in promo.get("users", []):
+                promo["users"].remove(order["user_id"])
+        order["promo_refunded"] = True
     user_active.pop(order["user_id"], None)
     thread_order.pop(order["thread_id"], None)
     dev_sessions.pop(order["thread_id"], None)
