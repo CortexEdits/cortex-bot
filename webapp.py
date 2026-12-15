@@ -117,6 +117,7 @@ def create_app(core, bot) -> web.Application:
     avatar_cache = {}  # {user_id: (когда, байты фото или None)}
     seen_keys = {}  # {(user_id, ключ): время} — защита от двойной отправки заявки
     promo_tries = {}  # {user_id: deque} — попытки ввода промокода (защита от перебора)
+    avatar_hits = {}  # {user_id: deque} — лимит на загрузку фото авторов отзывов
     preview_cache = {}  # {file_id: (когда, байты)} — превью не качается из Telegram при каждом показе
 
     def ok(**data):
@@ -231,11 +232,12 @@ def create_app(core, bot) -> web.Application:
         return ok(
             role=role,
             channel_url=core.CHANNEL_URL,
+            tiktok_url=core.TIKTOK_URL,
+            ny_promo=core.ny_promo_info(),
             support_url=core.SUPPORT_URL,
             accepting_orders=core.accepting_orders(),
             news=core.news_items,
             guides=guides,
-            works_url=core.REVIEWS_URL,
             active_order=core.user_active.get(user.id),
             pending_review=pending_review(user.id),
             free_count=sum(1 for o in core.orders.values()
@@ -283,7 +285,8 @@ def create_app(core, bot) -> web.Application:
         if order["status"] == "done":
             label, step = "Завершён", 5
         elif order["status"] == "cancelled":
-            label, step = "Отменён", stage
+            by_team = order.get("cancelled_by") == "team"
+            label, step = ("Закрыт командой" if by_team else "Отменён"), stage
         else:
             label, step = core.STEP_NAMES[stage], stage
         claimed = active and stage == 3 and bool(order.get("paid_claim"))
@@ -291,7 +294,9 @@ def create_app(core, bot) -> web.Application:
         if active and stage == 3 and order.get("pay_msg_id"):
             requisites = requisites_items(order.get("pay_text"))
         hint = ""
-        if active and stage == 1:
+        if order["status"] == "cancelled" and order.get("cancelled_by") == "team":
+            hint = "Заказ закрыт командой. Всё, что мы отправили, осталось в чате с ботом. Нужна помощь — напиши в поддержку."
+        elif active and stage == 1:
             hint = "Ждём, пока исполнитель возьмёт заказ. Уточнения — кнопка «Написать исполнителю»."
         elif active and stage == 2:
             hint = "Делаем эдит. Вопросы и уточнения — в чат с ботом."
@@ -339,6 +344,7 @@ def create_app(core, bot) -> web.Application:
             "can_cancel": active and core.client_cancel_error(order) is None,
             "is_completed": order["status"] == "done",
             "is_cancelled": order["status"] == "cancelled",
+            "closed_by_team": order["status"] == "cancelled" and order.get("cancelled_by") == "team",
             "reviewed": has_review(order),
         }
 
@@ -496,7 +502,7 @@ def create_app(core, bot) -> web.Application:
                 buffer = io.BytesIO()
                 await bot.download_file(tg_file.file_path, destination=buffer)
                 payload = buffer.getvalue()
-                if len(preview_cache) >= 6:
+                if len(preview_cache) >= 4:
                     preview_cache.pop(min(preview_cache, key=lambda k: preview_cache[k][0]), None)
                 preview_cache[info["file_id"]] = (time.monotonic(), payload)
         except Exception:
@@ -609,7 +615,16 @@ def create_app(core, bot) -> web.Application:
 
     async def review_avatar(request):
         """Фото профиля автора отзыва: бот берёт его у Telegram (если человек его не скрыл)."""
-        auth(request, limited=False)
+        user = auth(request, limited=False)  # карточки отзывов грузят много фото сразу — свой лимит
+        now = time.monotonic()
+        queue = avatar_hits.setdefault(user.id, deque())
+        queue.append(now)
+        while queue and now - queue[0] > 60:
+            queue.popleft()
+        if len(queue) > 150:
+            raise ApiError("Слишком много запросов, подожди немного", 429)
+        if len(avatar_hits) > 5000:
+            avatar_hits.clear()
         rv = core.reviews.get(to_int(request.match_info["no"], "номер"))
         if not rv:
             raise ApiError("Нет фото", 404)
@@ -1103,7 +1118,8 @@ def create_app(core, bot) -> web.Application:
     def promo_list() -> list:
         return [
             {"code": code, "percent": p.get("percent", 0), "used": p.get("used", 0),
-             "max_uses": p.get("max_uses", 0)}
+             "max_uses": p.get("max_uses", 0),
+             "until": core.fmt_ts(p["expires"]).split(" ")[0] if p.get("expires") else ""}
             for code, p in sorted(core.promos.items())
         ]
 
